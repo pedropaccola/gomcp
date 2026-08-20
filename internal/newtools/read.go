@@ -1,0 +1,204 @@
+package newtools
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"slices"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/pedropaccola/gomcp/internal/newmodel"
+	"github.com/pedropaccola/gomcp/internal/newworkspace"
+)
+
+var (
+	ErrEmptyInput = errors.New("empty input is unresolvable")
+)
+
+// ListModulesInput takes no target: it enumerates every module making
+// up this workspace.
+type ListModulesInput struct{}
+
+// ListModulesOutput is every internal module path, deliberately
+// excluding external modules — those are only known by whatever's been
+// lazily resolved so far, not a stable fact about the workspace.
+type ListModulesOutput struct {
+	Modules []newmodel.PackageEntryShort `json:"modules"`
+}
+
+// ListPackagesInput takes no target: it enumerates every installed
+// internal package.
+type ListPackagesInput struct{}
+
+// ListPackagesOutput is every installed package.
+type ListPackagesOutput struct {
+	Packages []newmodel.PackageEntryShort `json:"packages"`
+}
+
+// ListFilesInput addresses one package to list the files of.
+type ListFilesInput newmodel.TargetEntry
+
+// ListFilesOutput is every file in the addressed package.
+type ListFilesOutput struct {
+	Files []newmodel.FileEntryShort `json:"files"`
+}
+
+// ListSymbolsInput addresses one file to list the symbols of.
+type ListSymbolsInput newmodel.TargetEntry
+
+// ListSymbolsOutput is every top-level symbol in the addressed file.
+type ListSymbolsOutput struct {
+	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
+}
+
+// // ListMethodsInput addresses one type to list every method of, across
+// // every file in its package.
+// type ListMethodsInput newmodel.TargetEntry
+
+// // ListMethodsOutput is every method of the addressed type, across every
+// // file in its package.
+// type ListMethodsOutput []newmodel.SymbolEntryShort
+
+// DescribeFilesInput is one or more file targets to describe, all
+// resolved independently.
+type DescribeFilesInput newmodel.TargetEntries
+
+// DescribeFilesOutput is every resolved file, sorted by target.
+type DescribeFilesOutput struct {
+	Files []newmodel.FileEntry `json:"files"`
+}
+
+// DescribeSymbolsInput is one or more symbol targets to describe, all
+// resolved independently.
+type DescribeSymbolsInput newmodel.TargetEntries
+
+// DescribeSymbolsOutput is every resolved symbol, sorted by target.
+type DescribeSymbolsOutput struct {
+	Symbols []newmodel.SymbolEntry `json:"symbols"`
+}
+
+// FindSymbolRegexpInput is a Go regular expression matched against each
+// declaration's entire source — doc comment, signature, and body.
+type FindSymbolRegexpInput struct {
+	Regexp string `json:"regexp"`
+}
+
+// FindSymbolRegexpOutput is every declaration whose source matches the
+// regular expression.
+type FindSymbolRegexpOutput struct {
+	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
+}
+
+// FindSymbolImplementorsInput addresses one interface type to find
+// every implementor of.
+type FindSymbolImplementorsInput newmodel.TargetEntry
+
+// FindSymbolImplementorsOutput is every named type satisfying the
+// addressed interface.
+type FindSymbolImplementorsOutput struct {
+	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
+}
+
+// FindSymbolReferencesInput addresses one symbol to find every
+// reference to, resolved with full type information.
+type FindSymbolReferencesInput newmodel.TargetEntry
+
+// FindSymbolReferencesOutput is every declaration that references the
+// addressed symbol.
+type FindSymbolReferencesOutput struct {
+	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
+}
+
+// DiagnosticsWorkspaceInput takes no target: it reports the full
+// workspace diagnostic inventory.
+type DiagnosticsWorkspaceInput struct{}
+
+// DiagnosticsWorkspaceOutput is every current diagnostic, sorted by
+// target.
+type DiagnosticsWorkspaceOutput struct {
+	Diagnostics []newmodel.DiagnosticEntry `json:"diagnostics"`
+}
+
+func ListModules(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListModulesInput, ListModulesOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, _ ListModulesInput) (*mcp.CallToolResult, ListModulesOutput, error) {
+		out := workspace.ResolveModules()
+		slices.SortFunc(out, func(a, b newmodel.PackageEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, ListModulesOutput{Modules: out}, nil
+	}
+}
+
+func ListPackages(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListPackagesInput, ListPackagesOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, _ ListPackagesInput) (*mcp.CallToolResult, ListPackagesOutput, error) {
+		var out []newmodel.PackageEntryShort
+		pkgs := workspace.ResolvePackages(ctx, []string{})
+		for _, pkg := range pkgs {
+			out = append(out, pkg.PackageEntryShort)
+		}
+		slices.SortFunc(out, func(a, b newmodel.PackageEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, ListPackagesOutput{Packages: out}, nil
+	}
+}
+
+func ListFiles(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListFilesInput, ListFilesOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in ListFilesInput) (*mcp.CallToolResult, ListFilesOutput, error) {
+		var out []newmodel.FileEntryShort
+		files := workspace.ResolveFiles(ctx, []string{in.Target})
+		if len(files) == 0 {
+			return nil, ListFilesOutput{}, ErrEmptyInput
+		}
+		for _, file := range files {
+			out = append(out, file.FileEntryShort)
+		}
+		slices.SortFunc(out, func(a, b newmodel.FileEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, ListFilesOutput{Files: out}, nil
+	}
+}
+
+func ListSymbols(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListSymbolsInput, ListSymbolsOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in ListSymbolsInput) (*mcp.CallToolResult, ListSymbolsOutput, error) {
+		var out []newmodel.SymbolEntryShort
+		symbols := workspace.ResolveSymbols(ctx, []string{in.Target})
+		if len(symbols) == 0 {
+			return nil, ListSymbolsOutput{}, ErrEmptyInput
+		}
+		for _, symbol := range symbols {
+			out = append(out, symbol.SymbolEntryShort)
+		}
+		slices.SortFunc(out, func(a, b newmodel.SymbolEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, ListSymbolsOutput{Symbols: out}, nil
+	}
+}
+
+func DescribeFiles(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[DescribeFilesInput, DescribeFilesOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in DescribeFilesInput) (*mcp.CallToolResult, DescribeFilesOutput, error) {
+		out := workspace.ResolveFiles(ctx, in.Targets)
+		if len(out) == 0 {
+			return nil, DescribeFilesOutput{}, ErrEmptyInput
+		}
+		slices.SortFunc(out, func(a, b newmodel.FileEntry) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, DescribeFilesOutput{Files: out}, nil
+	}
+}
+
+func DescribeSymbols(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[DescribeSymbolsInput, DescribeSymbolsOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in DescribeSymbolsInput) (*mcp.CallToolResult, DescribeSymbolsOutput, error) {
+		out := workspace.ResolveSymbols(ctx, in.Targets)
+		if len(out) == 0 {
+			return nil, DescribeSymbolsOutput{}, ErrEmptyInput
+		}
+		slices.SortFunc(out, func(a, b newmodel.SymbolEntry) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, DescribeSymbolsOutput{Symbols: out}, nil
+	}
+}

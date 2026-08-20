@@ -11,6 +11,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pedropaccola/gomcp/internal/store"
 	"github.com/pedropaccola/gomcp/internal/tools"
+
+	"github.com/pedropaccola/gomcp/internal/newtools"
+	"github.com/pedropaccola/gomcp/internal/newworkspace"
 )
 
 const (
@@ -40,6 +43,8 @@ const (
 		"the rename to every resolved reference across the workspace automatically; " +
 		"edit_symbols' replacement only changes the declaration itself, leaving every other " +
 		"reference to the old name broken until a diagnostics_workspace call happens to catch it."
+
+	V2 = false
 )
 
 func main() {
@@ -81,25 +86,47 @@ func main() {
 		logf = log.Printf
 	}
 
-	st := store.NewStore(absCwd, logf)
-
-	server := mcp.NewServer(
-		&mcp.Implementation{
-			Name:    Name,
-			Title:   Name,
-			Version: Version,
-		},
-		&mcp.ServerOptions{
-			Instructions: Instructions,
-			InitializedHandler: func(ctx context.Context, _ *mcp.InitializedRequest) {
-				if err := st.Bootstrap(ctx); err != nil {
-					log.Fatalf("[Fatal] Failed to bootstrap: %v", err)
-				}
+	var server *mcp.Server
+	if V2 {
+		workspace := newworkspace.NewWorkspace(absCwd)
+		server = mcp.NewServer(
+			&mcp.Implementation{
+				Name:    Name,
+				Title:   Name,
+				Version: Version,
 			},
-		},
-	)
+			&mcp.ServerOptions{
+				Instructions: Instructions,
+				InitializedHandler: func(ctx context.Context, _ *mcp.InitializedRequest) {
+					if err := workspace.Bootstrap(ctx); err != nil {
+						log.Fatalf("[Fatal] Failed to bootstrap: %v", err)
+					}
+				},
+			},
+		)
 
-	tools.Register(server, st, *flagDiagLimit)
+		newtools.Register(server, workspace)
+	} else {
+		st := store.NewStore(absCwd, logf)
+
+		server = mcp.NewServer(
+			&mcp.Implementation{
+				Name:    Name,
+				Title:   Name,
+				Version: Version,
+			},
+			&mcp.ServerOptions{
+				Instructions: Instructions,
+				InitializedHandler: func(ctx context.Context, _ *mcp.InitializedRequest) {
+					if err := st.Bootstrap(ctx); err != nil {
+						log.Fatalf("[Fatal] Failed to bootstrap: %v", err)
+					}
+				},
+			},
+		)
+
+		tools.Register(server, st, *flagDiagLimit)
+	}
 
 	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil {
 		log.Fatalf("[Fatal] Server execution stopped: %v", err)
