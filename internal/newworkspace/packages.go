@@ -1,6 +1,7 @@
 package newworkspace
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -9,6 +10,11 @@ import (
 	"strings"
 
 	"github.com/pedropaccola/gomcp/internal/loader"
+)
+
+var (
+	ErrFileNotFound   = errors.New("file not found")
+	ErrSymbolNotFound = errors.New("symbol not found")
 )
 
 const (
@@ -52,11 +58,28 @@ func (sk SymbolKind) String() string {
 	return names[sk]
 }
 
-// Package is what the workspace needs to interact with any addressed
-// unit.
+// newSymbolKind translates a token.Token to a SymbolKind from a
+// ast.GenDecl.
+func newSymbolKind(tok token.Token) (SymbolKind, bool) {
+	switch tok {
+	case token.TYPE:
+		return KindType, true
+	case token.VAR:
+		return KindVar, true
+	case token.CONST:
+		return KindConst, true
+	default:
+		return KindUnknown, false
+	}
+}
+
+// Package is the shared surface for whoever must treat an internal
+// package and a dependency alike. Today only reading capabilities that
+// does not require type identity.
 type Package interface {
 	AllFiles() []File
-	FileAt(fileName string) (File, bool)
+	AllSymbols() []Symbol
+	FileAt(fileName string) (File, error)
 	Target() Target
 	ModulePath() string
 }
@@ -75,9 +98,8 @@ func (ep *ExternalPackage) AllFiles() []File {
 	files := make([]File, 0, len(ep.Files))
 	for _, fileSyntax := range ep.Files {
 		files = append(files, File{
-			Syntax:        fileSyntax,
-			Access:        AccessRead,
-			IsTypeChecked: true,
+			Syntax: fileSyntax,
+			Access: AccessRead,
 			Target: Target{
 				ImportPath: ep.ImportPath,
 				FileName:   fileSyntax.Name,
@@ -87,17 +109,24 @@ func (ep *ExternalPackage) AllFiles() []File {
 	return files
 }
 
-func (ep *ExternalPackage) FileAt(fileName string) (File, bool) {
+func (ep *ExternalPackage) AllSymbols() []Symbol {
+	var symbols []Symbol
+	for _, file := range ep.AllFiles() {
+		symbols = append(symbols, file.AllSymbols()...)
+	}
+	return symbols
+}
+
+func (ep *ExternalPackage) FileAt(fileName string) (File, error) {
 	fileSyntax, ok := ep.Files[fileName]
 	if !ok {
-		return File{}, false
+		return File{}, ErrFileNotFound
 	}
 	return File{
-		Syntax:        fileSyntax,
-		Access:        AccessRead,
-		IsTypeChecked: true,
-		Target:        Target{ImportPath: ep.ImportPath, FileName: fileSyntax.Name},
-	}, true
+		Syntax: fileSyntax,
+		Access: AccessRead,
+		Target: Target{ImportPath: ep.ImportPath, FileName: fileSyntax.Name},
+	}, nil
 }
 
 func (ep *ExternalPackage) ModulePath() string { return ep.modulePath }
@@ -127,10 +156,9 @@ func (ip *InternalPackage) AllFiles() []File {
 				access = AccessRead
 			}
 			files = append(files, File{
-				Syntax:        fileSyntax,
-				Access:        access,
-				IsTypeChecked: true,
-				Target:        Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
+				Syntax: fileSyntax,
+				Access: access,
+				Target: Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
 			})
 		}
 	}
@@ -140,16 +168,25 @@ func (ip *InternalPackage) AllFiles() []File {
 			access = AccessRead
 		}
 		files = append(files, File{
-			Syntax:        fileSyntax,
-			Access:        access,
-			IsTypeChecked: false,
-			Target:        Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
+			Syntax: fileSyntax,
+			Access: access,
+			Target: Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
 		})
 	}
 	return files
 }
 
-func (ip *InternalPackage) FileAt(fileName string) (File, bool) {
+func (ip *InternalPackage) AllSymbols() []Symbol {
+	var symbols []Symbol
+	for _, file := range ip.AllFiles() {
+		symbols = append(symbols, file.AllSymbols()...)
+	}
+	return symbols
+}
+
+// FileAt returns the file named fileName, searching Loaded's variants
+// then ParsedAdhoc in turn, or ErrFileNotFound.
+func (ip *InternalPackage) FileAt(fileName string) (File, error) {
 	for _, variant := range ip.Loaded.collectVariants() {
 		fileSyntax, ok := variant.Files[fileName]
 		if !ok {
@@ -160,11 +197,10 @@ func (ip *InternalPackage) FileAt(fileName string) (File, bool) {
 			access = AccessRead
 		}
 		return File{
-			Syntax:        fileSyntax,
-			Access:        access,
-			IsTypeChecked: true,
-			Target:        Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
-		}, true
+			Syntax: fileSyntax,
+			Access: access,
+			Target: Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
+		}, nil
 	}
 	if fileSyntax, ok := ip.ParsedAdhoc[fileName]; ok {
 		access := AccessWrite
@@ -172,16 +208,26 @@ func (ip *InternalPackage) FileAt(fileName string) (File, bool) {
 			access = AccessRead
 		}
 		return File{
-			Syntax:        fileSyntax,
-			Access:        access,
-			IsTypeChecked: false,
-			Target:        Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
-		}, true
+			Syntax: fileSyntax,
+			Access: access,
+			Target: Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
+		}, nil
 	}
-	return File{}, false
+	return File{}, ErrFileNotFound
 }
 
 func (ip *InternalPackage) ModulePath() string { return ip.modulePath }
+
+// SymbolAtTypesObject returns the symbol declaring obj, matching on
+// object identity rather than on any name, or ErrSymbolNotFound.
+func (ip *InternalPackage) SymbolAtTypesObject(obj types.Object) (Symbol, error) {
+	for _, sym := range ip.AllSymbols() {
+		if sym.TypesObject() == obj {
+			return sym, nil
+		}
+	}
+	return Symbol{}, ErrSymbolNotFound
+}
 
 func (ip *InternalPackage) Target() Target { return Target{ImportPath: ip.ImportPath} }
 
@@ -232,10 +278,9 @@ func (lp *LoadedPackages) collectVariants() []*PackageVariant {
 // File pairs a file's parsed Syntax with metadata resolved by its
 // parent package.
 type File struct {
-	Syntax        *Syntax
-	Access        FileAccess
-	IsTypeChecked bool
-	Target        Target
+	Syntax *Syntax
+	Access FileAccess
+	Target Target
 }
 
 func (f *File) AllSymbols() []Symbol {
@@ -269,18 +314,21 @@ func (f *File) Doc() string {
 	return f.Syntax.Ast.Doc.Text()
 }
 
-func (f *File) IsGenerated() bool { return f.Syntax.isGenerated() }
+func (f *File) IsGenerated() bool   { return f.Syntax.isGenerated() }
+func (f *File) IsTypeChecked() bool { return f.Syntax.TypesInfo != nil }
 
-func (f *File) SymbolAt(recv, name string) (Symbol, bool) {
+// SymbolAt returns the symbol declared as recv.name within f, or
+// ErrSymbolNotFound.
+func (f *File) SymbolAt(recv, name string) (Symbol, error) {
 	for _, sym := range f.AllSymbols() {
 		if sym.Target.SymbolRecv == recv && sym.Target.SymbolName == name {
-			return sym, true
+			return sym, nil
 		}
 	}
-	return Symbol{}, false
+	return Symbol{}, ErrSymbolNotFound
 }
 
-// Syntax is one source file's parsed content. Either a real syntax
+// Syntax is one source file's parsed content — either a real syntax
 // file behind a compiled PackageVariant/ExternalPackage's own
 // type-checking session, or a standalone-parsed adhoc file, in which
 // case Reason explains how its import path was derived.
@@ -290,7 +338,8 @@ type Syntax struct {
 
 	FileSet     *token.FileSet
 	Ast         *ast.File
-	BuildTags   []string // Extracted build directives (e.g. "//go:build ignore")
+	TypesInfo   *types.Info // nil when this file was never type-checked
+	BuildTags   []string    // Extracted build directives (e.g. "//go:build ignore")
 	Source      []byte
 	Diagnostics []FileDiagnostic   // This file's own parse and type errors
 	Reason      loader.AdhocReason // "" for a compiled file; set only for adhoc
@@ -299,75 +348,52 @@ type Syntax struct {
 func (fn *Syntax) isGenerated() bool { return ast.IsGenerated(fn.Ast) }
 
 // NewSyntax builds a Syntax for absPath from astFile and src.
-func NewSyntax(absPath string, astFile *ast.File, fset *token.FileSet, src []byte, diags []FileDiagnostic) *Syntax {
+func NewSyntax(absPath string, astFile *ast.File, fset *token.FileSet, src []byte, typesInfo *types.Info, diags []FileDiagnostic) *Syntax {
 	return &Syntax{
 		Name:        filepath.Base(absPath),
 		AbsPath:     absPath,
 		FileSet:     fset,
 		Ast:         astFile,
+		TypesInfo:   typesInfo,
 		Source:      src,
 		Diagnostics: diags,
 	}
 }
 
-// Symbol is one top-level declaration within a File.
+// Symbol is one top-level declaration within a File. Ident is the
+// identifier declaring it, resolved at construction: a grouped
+// ValueSpec declares several, and only the constructor knows which one
+// this Symbol addresses.
 type Symbol struct {
 	FileSet    *token.FileSet
 	FileSource []byte
 	Decl       ast.Decl
 	Spec       ast.Spec
-	Kind       SymbolKind
+	Ident      *ast.Ident
+	doc        *ast.CommentGroup
+	TypesInfo  *types.Info // nil when this symbol's file was never type-checked
 
-	Access        FileAccess
-	IsTypeChecked bool
-	Target        Target
+	Kind   SymbolKind
+	Access FileAccess
+	Target Target
 }
 
-// Signature slices decl/spec's own declaration header straight out of
-// FileSource: the func/method header up to its body's opening brace, or
-// the bare declaration line for a type/var/const member (doc comment
-// excluded either way).
-func (s *Symbol) Signature() string {
-	var start, end token.Pos
-	switch d := s.Decl.(type) {
-	case *ast.FuncDecl:
-		start, end = d.Pos(), d.End()
-		if d.Body != nil {
-			end = d.Body.Lbrace
-		}
-	default:
-		if s.Spec == nil {
-			return ""
-		}
-		start, end = s.Spec.Pos(), s.Spec.End()
-	}
-	startOff, endOff := s.FileSet.Position(start).Offset, s.FileSet.Position(end).Offset
-	if startOff < 0 || endOff > len(s.FileSource) || startOff > endOff {
-		return ""
-	}
-	return strings.TrimRight(string(s.FileSource[startOff:endOff]), " \t\n")
-}
-
-// Doc returns s's own doc comment: the spec's, for a grouped
-// const/var member with its own leading comment, falling back to the
-// enclosing decl's.
+// Doc returns the symbol's own doc comment.
 func (s *Symbol) Doc() string {
-	doc := s.commentGroup()
-	if doc == nil {
+	if s.doc == nil {
 		return ""
 	}
-	return doc.Text()
+	return s.doc.Text()
 }
 
 // Directives returns every compiler directive (e.g. "go:generate")
-// found in s's own doc comment, same precedence as Doc.
+// found in the symbol's own doc comment.
 func (s *Symbol) Directives() []string {
-	doc := s.commentGroup()
-	if doc == nil {
+	if s.doc == nil {
 		return nil
 	}
 	var directives []string
-	for _, comment := range doc.List {
+	for _, comment := range s.doc.List {
 		if _, ok := ast.ParseDirective(comment.Slash, comment.Text); ok {
 			directive, _ := strings.CutPrefix(comment.Text, "//")
 			directives = append(directives, directive)
@@ -376,21 +402,54 @@ func (s *Symbol) Directives() []string {
 	return directives
 }
 
-// Source returns decl/spec's complete text as written, doc comment
-// and body included.
-func (s *Symbol) Source() string {
-	var start, end token.Pos
-	switch d := s.Decl.(type) {
-	case *ast.FuncDecl:
-		start, end = d.Pos(), d.End()
-	default:
-		if s.Spec == nil {
-			return ""
-		}
-		start, end = s.Spec.Pos(), s.Spec.End()
+// IsReferenceOf reports whether s's own declaration mentions obj.
+// Scoped to sourceNode, so a reference from one member of a grouped
+// const/var block is not attributed to members declared in sibling
+// specs. Names sharing a single spec ("var a, b = 1, f()") share that
+// node, and so report alike. Nothing narrower exists to scope to when
+// one expression supplies several names.
+func (s *Symbol) IsReferenceOf(obj types.Object) bool {
+	if s.TypesInfo == nil {
+		return false
 	}
-	if doc := s.commentGroup(); doc != nil {
-		start = doc.Pos()
+	found := false
+	ast.Inspect(s.sourceNode(), func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if ident, ok := n.(*ast.Ident); ok && s.TypesInfo.Uses[ident] == obj {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// IsTypeChecked reports whether s resolves to a go/types object.
+func (s *Symbol) IsTypeChecked() bool { return s.TypesInfo != nil }
+
+// TypesObject returns the types.Object s declares, or nil when s is not
+// type-checked.
+func (s *Symbol) TypesObject() types.Object {
+	if s.TypesInfo == nil || s.Ident == nil {
+		return nil
+	}
+	return s.TypesInfo.Defs[s.Ident]
+}
+
+// Signature slices Symbol's own declaration header straight out of
+// FileSource: the func/method header up to its body's opening brace, or
+// the bare declaration line for a type/var/const member — doc comment
+// excluded either way. Never touches go/types, so it's identical for
+// type-checked and adhoc symbols alike.
+func (s *Symbol) Signature() string {
+	node := s.sourceNode()
+	if node == nil {
+		return ""
+	}
+	start, end := node.Pos(), node.End()
+	if fn, ok := node.(*ast.FuncDecl); ok && fn.Body != nil {
+		end = fn.Body.Lbrace
 	}
 	startOff, endOff := s.FileSet.Position(start).Offset, s.FileSet.Position(end).Offset
 	if startOff < 0 || endOff > len(s.FileSource) || startOff > endOff {
@@ -399,43 +458,53 @@ func (s *Symbol) Source() string {
 	return strings.TrimRight(string(s.FileSource[startOff:endOff]), " \t\n")
 }
 
-func (s *Symbol) commentGroup() *ast.CommentGroup {
-	switch sp := s.Spec.(type) {
-	case *ast.TypeSpec:
-		if sp.Doc != nil {
-			return sp.Doc
-		}
-	case *ast.ValueSpec:
-		if sp.Doc != nil {
-			return sp.Doc
-		}
+// Source returns s's complete text as written, doc comment and body
+// included — the opposite of Signature, which strips both.
+func (s *Symbol) Source() string {
+	node := s.sourceNode()
+	if node == nil {
+		return ""
 	}
-	switch d := s.Decl.(type) {
-	case *ast.FuncDecl:
-		return d.Doc
-	case *ast.GenDecl:
-		return d.Doc
+	start, end := node.Pos(), node.End()
+	if s.doc != nil {
+		start = s.doc.Pos()
 	}
-	return nil
+	startOff, endOff := s.FileSet.Position(start).Offset, s.FileSet.Position(end).Offset
+	if startOff < 0 || endOff > len(s.FileSource) || startOff > endOff {
+		return ""
+	}
+	return strings.TrimRight(string(s.FileSource[startOff:endOff]), " \t\n")
 }
 
-// NewSymbol builds a Symbol addressed within file, extracting Access,
-// IsTypeChecked, FileSet, FileSource, and the package/file portion of
-// Target from it.
-func NewSymbol(file File, decl ast.Decl, spec ast.Spec, kind SymbolKind, recv, name string) Symbol {
+// sourceNode returns the narrowest node Symbol occupies: its spec when
+// it has one, its whole declaration otherwise. Spec is nil only for a
+// FuncDecl, which owns its declaration outright.
+func (s *Symbol) sourceNode() ast.Node {
+	if s.Spec != nil {
+		return s.Spec
+	}
+	return s.Decl
+}
+
+// NewSymbol builds a Symbol declared by ident within file, extracting
+// Access, FileSet, FileSource, TypesInfo, and the package/file portion
+// of Target from it.
+func NewSymbol(file File, decl ast.Decl, spec ast.Spec, kind SymbolKind, recv string, ident *ast.Ident) Symbol {
 	return Symbol{
-		Access:        file.Access,
-		IsTypeChecked: file.IsTypeChecked,
-		FileSet:       file.Syntax.FileSet,
-		FileSource:    file.Syntax.Source,
-		Decl:          decl,
-		Spec:          spec,
-		Kind:          kind,
+		Access:     file.Access,
+		FileSet:    file.Syntax.FileSet,
+		FileSource: file.Syntax.Source,
+		TypesInfo:  file.Syntax.TypesInfo,
+		Decl:       decl,
+		Spec:       spec,
+		Ident:      ident,
+		Kind:       kind,
+		doc:        declDoc(decl, spec),
 		Target: Target{
 			ImportPath: file.Target.ImportPath,
 			FileName:   file.Target.FileName,
 			SymbolRecv: recv,
-			SymbolName: name,
+			SymbolName: ident.Name,
 		},
 	}
 }
@@ -449,7 +518,7 @@ func NewSymbols(file File, decl ast.Decl) []Symbol {
 			kind = KindMethod
 			recv = recvTypeName(d.Recv.List[0].Type)
 		}
-		return []Symbol{NewSymbol(file, d, nil, kind, recv, d.Name.Name)}
+		return []Symbol{NewSymbol(file, d, nil, kind, recv, d.Name)}
 	case *ast.GenDecl:
 		kind, ok := newSymbolKind(d.Tok)
 		if !ok {
@@ -457,8 +526,8 @@ func NewSymbols(file File, decl ast.Decl) []Symbol {
 		}
 		var symbols []Symbol
 		for _, spec := range d.Specs {
-			for _, name := range specNames(spec) {
-				symbols = append(symbols, NewSymbol(file, d, spec, kind, "", name))
+			for _, ident := range specIdents(spec) {
+				symbols = append(symbols, NewSymbol(file, d, spec, kind, "", ident))
 			}
 		}
 		return symbols
@@ -482,34 +551,40 @@ func recvTypeName(expr ast.Expr) string {
 	return ""
 }
 
-// specNames returns every name a GenDecl spec declares. One for a
-// TypeSpec, one or more for a ValueSpec grouping several names on one
+// specIdents returns every identifier a GenDecl spec declares. One for
+// a TypeSpec, one or more for a ValueSpec grouping several names on one
 // line (e.g. "var a, b int").
-func specNames(spec ast.Spec) []string {
+func specIdents(spec ast.Spec) []*ast.Ident {
 	switch s := spec.(type) {
 	case *ast.TypeSpec:
-		return []string{s.Name.Name}
+		return []*ast.Ident{s.Name}
 	case *ast.ValueSpec:
-		names := make([]string, 0, len(s.Names))
-		for _, n := range s.Names {
-			names = append(names, n.Name)
-		}
-		return names
+		return s.Names
 	}
 	return nil
 }
 
-// newSymbolKind translates a token.Token to a SymbolKind from a
-// ast.GenDecl.
-func newSymbolKind(tok token.Token) (SymbolKind, bool) {
-	switch tok {
-	case token.TYPE:
-		return KindType, true
-	case token.VAR:
-		return KindVar, true
-	case token.CONST:
-		return KindConst, true
-	default:
-		return KindUnknown, false
+// declDoc resolves a declaration's doc comment: the spec's own, for a
+// grouped const/var member carrying its own leading comment, falling
+// back to the enclosing decl's — which is where the parser attaches an
+// ungrouped declaration's comment, and where a whole group's shared
+// comment lives.
+func declDoc(decl ast.Decl, spec ast.Spec) *ast.CommentGroup {
+	switch sp := spec.(type) {
+	case *ast.TypeSpec:
+		if sp.Doc != nil {
+			return sp.Doc
+		}
+	case *ast.ValueSpec:
+		if sp.Doc != nil {
+			return sp.Doc
+		}
 	}
+	switch d := decl.(type) {
+	case *ast.FuncDecl:
+		return d.Doc
+	case *ast.GenDecl:
+		return d.Doc
+	}
+	return nil
 }

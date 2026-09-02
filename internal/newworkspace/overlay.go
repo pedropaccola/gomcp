@@ -47,25 +47,16 @@ func (vfs *OverlayFS) ClearDirty(absPath string) {
 	delete(vfs.dirty, filepath.Clean(absPath))
 }
 
-// DirtyFilesOverlay resolves every currently-dirty path to its
-// Syntax's current source, searching internalPkgs for the file
-// whose basename matches and whose own AbsPath confirms it's the
-// one dirtied — two files can share a basename across different
-// directories, but never within the same package.
-// The type assertion to *InternalPackage is a deliberate guard:
-// dirty-tracking must never walk an ExternalPackage. A dirty path
-// with no matching file is silently skipped.
-func (vfs *OverlayFS) DirtyFilesOverlay(internalPkgs map[string]Package) map[string][]byte {
+// DirtyFilesOverlay maps every dirty absolute path to its current
+// in-memory content, for go/packages to load in place of disk. A dirty
+// path with no matching file is silently skipped.
+func (vfs *OverlayFS) DirtyFilesOverlay(internalPkgs map[string]*InternalPackage) map[string][]byte {
 	overlay := make(map[string][]byte, len(vfs.dirty))
 	for absPath := range vfs.dirty {
 		fileName := filepath.Base(absPath)
-		for _, pkg := range internalPkgs {
-			ip, ok := pkg.(*InternalPackage)
-			if !ok {
-				continue
-			}
-			file, ok := ip.FileAt(fileName)
-			if !ok || file.Syntax.AbsPath != absPath {
+		for _, ip := range internalPkgs {
+			file, err := ip.FileAt(fileName)
+			if err != nil || file.Syntax.AbsPath != absPath {
 				continue
 			}
 			overlay[absPath] = file.Syntax.Source

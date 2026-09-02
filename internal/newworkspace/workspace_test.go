@@ -59,7 +59,7 @@ func TestWorkspaceResolvePackage(t *testing.T) {
 func TestWorkspaceResolveFile(t *testing.T) {
 	ctx := context.Background()
 	w := NewWorkspace("/root")
-	fn := parseGoFile(t, "/root/internal/foo/bar.go", "//go:build linux\n\n// Package foo does X.\npackage foo\n")
+	fn := parseCheckedGoFile(t, "/root/internal/foo/bar.go", "//go:build linux\n\n// Package foo does X.\npackage foo\n")
 	w.internalPkgs["internal/foo"] = &InternalPackage{
 		ImportPath: "internal/foo",
 		DirPath:    "/root/internal/foo",
@@ -78,7 +78,7 @@ func TestWorkspaceResolveFile(t *testing.T) {
 		if e.FileAccess != "read,write" {
 			t.Errorf("FileAccess = %q, want read,write", e.FileAccess)
 		}
-		if e.TypeChecked == nil || !*e.TypeChecked {
+		if !e.TypeChecked {
 			t.Errorf("TypeChecked = %v, want true", e.TypeChecked)
 		}
 		if want := []string{"go:build linux"}; !slices.Equal(e.Directives, want) {
@@ -102,7 +102,6 @@ func TestWorkspaceResolveFile(t *testing.T) {
 }
 
 func TestResolvePackageLookup(t *testing.T) {
-	ctx := context.Background()
 	w := NewWorkspace("/root")
 	internalPkg := &InternalPackage{ImportPath: "internal/foo", DirPath: "/root/internal/foo", Loaded: &LoadedPackages{Prod: &PackageVariant{}}}
 	externalPkg := &ExternalPackage{ImportPath: "fmt"}
@@ -113,7 +112,7 @@ func TestResolvePackageLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseTarget: %v", err)
 	}
-	if pkg, err := w.resolvePackage(ctx, tgt); err != nil || pkg != Package(internalPkg) {
+	if pkg, err := w.resolvePackage(tgt, true); err != nil || pkg != Package(internalPkg) {
 		t.Errorf("resolvePackage(internal/foo) = %v, %v", pkg, err)
 	}
 
@@ -121,15 +120,18 @@ func TestResolvePackageLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseTarget: %v", err)
 	}
-	if pkg, err := w.resolvePackage(ctx, tgt); err != nil || pkg != Package(externalPkg) {
+	if pkg, err := w.resolvePackage(tgt, true); err != nil || pkg != Package(externalPkg) {
 		t.Errorf("resolvePackage(fmt) = %v, %v (want internalPkgs-miss falling back to externalPkgs)", pkg, err)
+	}
+	if _, err := w.resolvePackage(tgt, false); !errors.Is(err, ErrPkgNotFound) {
+		t.Errorf("resolvePackage(fmt, includeExternal=false) err = %v, want ErrPkgNotFound", err)
 	}
 
 	tgt, err = ParseTarget("internal/missing")
 	if err != nil {
 		t.Fatalf("ParseTarget: %v", err)
 	}
-	if _, err := w.resolvePackage(ctx, tgt); !errors.Is(err, ErrPkgNotFound) {
+	if _, err := w.resolvePackage(tgt, true); !errors.Is(err, ErrPkgNotFound) {
 		t.Errorf("resolvePackage(missing) err = %v, want ErrPkgNotFound", err)
 	}
 }
@@ -221,8 +223,10 @@ func TestBelongsToLoadedModule(t *testing.T) {
 // TestWorkspaceBootstrapAndLazyExternalLoad exercises the real loader,
 // unlike this file's other tests: Bootstrap installs a real temp
 // module, then resolving "fmt" (never installed and unrelated to any
-// loaded module) must fall through to a genuine lazy external load.
+// loaded module) must fall through to a genuine lazy external load via
+// installMissingExternals — resolvePackage itself never loads.
 func TestWorkspaceBootstrapAndLazyExternalLoad(t *testing.T) {
+	ctx := context.Background()
 	dir := t.TempDir()
 	pkgDir := filepath.Join(dir, "pkg")
 	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
@@ -232,23 +236,547 @@ func TestWorkspaceBootstrapAndLazyExternalLoad(t *testing.T) {
 	writeFile(t, filepath.Join(pkgDir, "pkg.go"), "package pkg\n\nfunc Hello() string { return \"hi\" }\n")
 
 	w := NewWorkspace(dir)
-	if err := w.Bootstrap(context.Background()); err != nil {
+	if err := w.Bootstrap(ctx); err != nil {
 		t.Fatalf("Bootstrap: %v", err)
 	}
 	if _, ok := w.internalPkgs["bootstraptest/pkg"]; !ok {
 		t.Fatalf("Bootstrap did not install bootstraptest/pkg")
 	}
 
-	w.mu.Lock()
-	pkg, err := w.resolvePackage(context.Background(), Target{ImportPath: "fmt"})
-	w.mu.Unlock()
-	if err != nil {
-		t.Fatalf("resolvePackage(fmt): %v", err)
+	t.Run("lazily loads an unseen dependency", func(t *testing.T) {
+		got := w.ResolvePackages(ctx, []string{"fmt"})
+		if len(got) != 1 || got[0].Error != "" {
+			t.Fatalf("ResolvePackages(fmt) = %+v, want one error-free entry", got)
+		}
+		if _, ok := w.externalPkgs["fmt"]; !ok {
+			t.Error("fmt was not cached into externalPkgs after lazy load")
+		}
+	})
+
+	t.Run("an unresolvable path is never installed", func(t *testing.T) {
+		// go/packages reports an unresolvable import path as an ordinary
+		// package carrying only an error, so without buildExternalPackages'
+		// own filter this would install an empty ExternalPackage and then
+		// resolve against it successfully, forever.
+		const bogus = "example.com/definitely/not/real"
+		got := w.ResolvePackages(ctx, []string{bogus})
+		if len(got) != 1 || got[0].Error == "" {
+			t.Fatalf("ResolvePackages(%s) = %+v, want an error entry", bogus, got)
+		}
+		if _, ok := w.externalPkgs[bogus]; ok {
+			t.Errorf("%s was installed into externalPkgs, want skipped", bogus)
+		}
+	})
+}
+
+func TestFindSymbolsMatching(t *testing.T) {
+	w := NewWorkspace("/root")
+	prodFile := parseCheckedGoFile(t, "/root/internal/foo/a.go", "package foo\n\n// Alpha does alpha things.\nfunc Alpha() { alphaCall() }\n\nfunc Beta() {}\n")
+	adhocFile := parseGoFile(t, "/root/internal/foo/ignored.go", "//go:build ignore\n\npackage foo\n\nfunc Gamma() { alphaCall() }\n")
+	w.internalPkgs["internal/foo"] = &InternalPackage{
+		ImportPath:  "internal/foo",
+		DirPath:     "/root/internal/foo",
+		Loaded:      &LoadedPackages{Prod: &PackageVariant{Files: map[string]*Syntax{prodFile.Name: prodFile}}},
+		ParsedAdhoc: map[string]*Syntax{adhocFile.Name: adhocFile},
 	}
-	if pkg.Target().RenderPackage() != "fmt" {
-		t.Errorf("resolvePackage(fmt) = %+v, want fmt", pkg)
+	// Declares its own Alpha: any hit from here means externals were searched.
+	extFile := parseGoFile(t, "/root/ext/ext.go", "package ext\n\nfunc Alpha() {}\n")
+	w.externalPkgs["example.com/ext"] = &ExternalPackage{
+		ImportPath: "example.com/ext",
+		Files:      map[string]*Syntax{extFile.Name: extFile},
 	}
-	if _, ok := w.externalPkgs["fmt"]; !ok {
-		t.Error("fmt was not cached into externalPkgs after lazy load")
+
+	targetsOf := func(t *testing.T, pattern string) map[string]newmodel.SymbolEntryShort {
+		t.Helper()
+		got, err := w.FindSymbolsMatching(pattern)
+		if err != nil {
+			t.Fatalf("FindSymbolsMatching(%q): %v", pattern, err)
+		}
+		byTarget := make(map[string]newmodel.SymbolEntryShort, len(got))
+		for _, e := range got {
+			byTarget[e.Target] = e
+		}
+		if len(byTarget) != len(got) {
+			t.Errorf("FindSymbolsMatching(%q) returned duplicate targets: %+v", pattern, got)
+		}
+		return byTarget
 	}
+
+	t.Run("matches bodies across compiled and adhoc files", func(t *testing.T) {
+		got := targetsOf(t, "alphaCall")
+		if len(got) != 2 {
+			t.Fatalf("got %d matches, want 2: %+v", len(got), got)
+		}
+		compiled, ok := got["internal/foo/a.go:Alpha"]
+		if !ok {
+			t.Fatal("compiled match missing")
+		}
+		if !compiled.TypeChecked {
+			t.Errorf("compiled TypeChecked = %v, want true", compiled.TypeChecked)
+		}
+		adhoc, ok := got["internal/foo/ignored.go:Gamma"]
+		if !ok {
+			t.Fatal("adhoc match missing")
+		}
+		if adhoc.TypeChecked {
+			t.Errorf("adhoc TypeChecked = %v, want false", adhoc.TypeChecked)
+		}
+	})
+
+	t.Run("matches doc comments, not just signature and body", func(t *testing.T) {
+		got := targetsOf(t, "does alpha things")
+		if len(got) != 1 {
+			t.Fatalf("got %d matches, want 1: %+v", len(got), got)
+		}
+		if _, ok := got["internal/foo/a.go:Alpha"]; !ok {
+			t.Errorf("doc-comment match = %+v, want internal/foo/a.go:Alpha", got)
+		}
+	})
+
+	t.Run("never searches external packages", func(t *testing.T) {
+		got := targetsOf(t, "func Alpha")
+		if len(got) != 1 {
+			t.Fatalf("got %d matches, want 1 (external Alpha must not match): %+v", len(got), got)
+		}
+		if _, ok := got["internal/foo/a.go:Alpha"]; !ok {
+			t.Errorf("match = %+v, want the internal Alpha only", got)
+		}
+	})
+
+	t.Run("empty pattern yields no results, like the other resolvers", func(t *testing.T) {
+		got, err := w.FindSymbolsMatching("")
+		if err != nil {
+			t.Fatalf("FindSymbolsMatching(empty) err = %v, want nil", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("FindSymbolsMatching(empty) = %d entries, want 0", len(got))
+		}
+	})
+
+	t.Run("no match yields no results", func(t *testing.T) {
+		if got := targetsOf(t, "nothingMatchesThis"); len(got) != 0 {
+			t.Errorf("got %d matches, want 0: %+v", len(got), got)
+		}
+	})
+
+	t.Run("malformed pattern", func(t *testing.T) {
+		if _, err := w.FindSymbolsMatching("(["); !errors.Is(err, ErrMalformedPattern) {
+			t.Errorf("FindSymbolsMatching(malformed) err = %v, want ErrMalformedPattern", err)
+		}
+	})
+}
+
+// TestFindReferences exercises the real loader: object identity across
+// packages only holds within one packages.Load session, so a
+// hand-built fixture cannot stand in for it.
+func TestFindReferences(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"core", "consumer"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module reftest\n\ngo 1.23\n")
+	writeFile(t, filepath.Join(dir, "core", "core.go"),
+		"package core\n\n"+
+			"func Target() int { return 1 }\n\n"+
+			"func SameFileUser() int { return Target() }\n\n"+
+			"func Unrelated() int { return 0 }\n\n"+
+			"func Recursive() int { return Recursive() }\n\n"+
+			"const (\n\tUsesTarget = 1\n\tPlain      = 2\n)\n")
+	writeFile(t, filepath.Join(dir, "core", "sibling.go"),
+		"package core\n\nfunc OtherFileUser() int { return Target() }\n")
+	writeFile(t, filepath.Join(dir, "core", "ignored.go"),
+		"//go:build ignore\n\npackage core\n\nfunc AdhocUser() int { return Target() }\n")
+	writeFile(t, filepath.Join(dir, "consumer", "consumer.go"),
+		"package consumer\n\nimport \"reftest/core\"\n\nfunc CrossPkgUser() int { return core.Target() }\n")
+
+	w := NewWorkspace(dir)
+	if err := w.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+
+	t.Run("finds references across files and packages", func(t *testing.T) {
+		got, err := w.FindReferences("reftest/core/core.go:Target")
+		if err != nil {
+			t.Fatalf("FindReferences: %v", err)
+		}
+		found := make(map[string]bool, len(got))
+		for _, e := range got {
+			found[e.Target] = true
+		}
+		for _, want := range []string{
+			"reftest/core/core.go:SameFileUser",
+			"reftest/core/sibling.go:OtherFileUser",
+			"reftest/consumer/consumer.go:CrossPkgUser",
+		} {
+			if !found[want] {
+				t.Errorf("missing %q from %+v", want, got)
+			}
+		}
+		if found["reftest/core/core.go:Unrelated"] {
+			t.Error("Unrelated reported as a reference")
+		}
+		// Never type-checked, so its reference is invisible.
+		if found["reftest/core/ignored.go:AdhocUser"] {
+			t.Error("adhoc AdhocUser reported as a reference, want skipped")
+		}
+		if len(got) != 3 {
+			t.Errorf("got %d references, want exactly 3: %+v", len(got), got)
+		}
+	})
+
+	t.Run("a recursive declaration is not its own reference", func(t *testing.T) {
+		got, err := w.FindReferences("reftest/core/core.go:Recursive")
+		if err != nil {
+			t.Fatalf("FindReferences: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("got %+v, want no entries", got)
+		}
+	})
+
+	t.Run("a grouped const member is not attributed to its siblings", func(t *testing.T) {
+		got, err := w.FindReferences("reftest/core/core.go:UsesTarget")
+		if err != nil {
+			t.Fatalf("FindReferences: %v", err)
+		}
+		for _, e := range got {
+			if e.Target == "reftest/core/core.go:Plain" {
+				t.Errorf("sibling const Plain reported as a reference: %+v", got)
+			}
+		}
+	})
+
+	t.Run("an adhoc target is refused", func(t *testing.T) {
+		_, err := w.FindReferences("reftest/core/ignored.go:AdhocUser")
+		if !errors.Is(err, ErrNotTypeChecked) {
+			t.Errorf("err = %v, want ErrNotTypeChecked", err)
+		}
+	})
+
+	t.Run("a non-symbol target is refused", func(t *testing.T) {
+		if _, err := w.FindReferences("reftest/core"); !errors.Is(err, ErrSymbolNotFound) {
+			t.Errorf("err = %v, want ErrSymbolNotFound", err)
+		}
+	})
+
+	t.Run("an external target is refused", func(t *testing.T) {
+		if _, err := w.FindReferences("fmt/print.go:Println"); !errors.Is(err, ErrPkgNotFound) {
+			t.Errorf("err = %v, want ErrPkgNotFound", err)
+		}
+	})
+}
+
+// TestFindMethods exercises the real loader: method sets and alias
+// resolution are go/types facts, and object identity only holds within
+// one packages.Load session.
+func TestFindMethods(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "core"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module methtest\n\ngo 1.23\n")
+	writeFile(t, filepath.Join(dir, "core", "core.go"),
+		"package core\n\n"+
+			"type Base struct{}\n\n"+
+			"func (b *Base) PointerMethod() string { return \"p\" }\n\n"+
+			"func (b Base) ValueMethod() string { return \"v\" }\n\n"+
+			"type Alias = Base\n\n"+
+			"func (a *Alias) ViaAlias() string { return \"a\" }\n\n"+
+			"type Other struct{}\n\n"+
+			"func (o *Other) OtherMethod() {}\n\n"+
+			"type Wrapper struct{ Base }\n\n"+
+			"type Iface interface{ M() }\n\n"+
+			"type MyIface Iface\n\n"+
+			"type Num = int\n\n"+
+			"type Box[T any] struct{ v T }\n\n"+
+			"func (b *Box[T]) Get() T { return b.v }\n")
+	writeFile(t, filepath.Join(dir, "core", "more.go"),
+		"package core\n\nfunc (b *Base) OtherFileMethod() string { return \"o\" }\n")
+	writeFile(t, filepath.Join(dir, "core", "ignored.go"),
+		"//go:build ignore\n\npackage core\n\n"+
+			"type AdhocType struct{}\n\n"+
+			"func (a *AdhocType) AdhocOwn() {}\n\n"+
+			"func (b *Base) AdhocMethod() {}\n")
+
+	w := NewWorkspace(dir)
+	if err := w.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+
+	const baseTarget = "methtest/core/core.go:Base"
+
+	targetsOf := func(t *testing.T, entries []newmodel.SymbolEntryShort) map[string]bool {
+		t.Helper()
+		found := make(map[string]bool, len(entries))
+		for _, e := range entries {
+			found[e.Target] = true
+		}
+		return found
+	}
+
+	t.Run("declared methods across every file of the package", func(t *testing.T) {
+		resolved, got, err := w.FindMethods(baseTarget)
+		if err != nil {
+			t.Fatalf("FindMethods: %v", err)
+		}
+		if resolved != baseTarget {
+			t.Errorf("resolved = %q, want %q", resolved, baseTarget)
+		}
+		found := targetsOf(t, got)
+		for _, want := range []string{
+			"methtest/core/core.go:Base.PointerMethod",
+			"methtest/core/core.go:Base.ValueMethod",
+			"methtest/core/more.go:Base.OtherFileMethod",
+		} {
+			if !found[want] {
+				t.Errorf("missing %q from %+v", want, got)
+			}
+		}
+		if found["methtest/core/core.go:Other.OtherMethod"] {
+			t.Error("another type's method reported")
+		}
+		// Declared in an adhoc file, so never type-checked and invisible.
+		if found["methtest/core/ignored.go:Base.AdhocMethod"] {
+			t.Error("adhoc-declared method reported")
+		}
+		if len(got) != 4 {
+			t.Errorf("got %d methods, want exactly 4: %+v", len(got), got)
+		}
+	})
+
+	t.Run("a method written against an alias receiver belongs to the defined type", func(t *testing.T) {
+		_, got, err := w.FindMethods(baseTarget)
+		if err != nil {
+			t.Fatalf("FindMethods: %v", err)
+		}
+		// Its Target.SymbolRecv is the literal "Alias": a receiver-name scan
+		// would miss it, object identity does not.
+		if !targetsOf(t, got)["methtest/core/core.go:Alias.ViaAlias"] {
+			t.Errorf("ViaAlias missing from %+v", got)
+		}
+	})
+
+	t.Run("querying the alias answers as the defined type", func(t *testing.T) {
+		resolved, got, err := w.FindMethods("methtest/core/core.go:Alias")
+		if err != nil {
+			t.Fatalf("FindMethods: %v", err)
+		}
+		if resolved != baseTarget {
+			t.Errorf("resolved = %q, want %q", resolved, baseTarget)
+		}
+		_, viaBase, err := w.FindMethods(baseTarget)
+		if err != nil {
+			t.Fatalf("FindMethods(base): %v", err)
+		}
+		if len(got) != len(viaBase) {
+			t.Fatalf("alias returned %d methods, defined type returned %d", len(got), len(viaBase))
+		}
+		viaAlias := targetsOf(t, got)
+		for target := range targetsOf(t, viaBase) {
+			if !viaAlias[target] {
+				t.Errorf("alias result missing %q", target)
+			}
+		}
+	})
+
+	t.Run("promoted methods excluded, found on the embedded type", func(t *testing.T) {
+		_, got, err := w.FindMethods("methtest/core/core.go:Wrapper")
+		if err != nil {
+			t.Fatalf("FindMethods: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("Wrapper declares no methods, got %+v", got)
+		}
+	})
+
+	t.Run("generic receiver resolves", func(t *testing.T) {
+		_, got, err := w.FindMethods("methtest/core/core.go:Box")
+		if err != nil {
+			t.Fatalf("FindMethods: %v", err)
+		}
+		if len(got) != 1 || !targetsOf(t, got)["methtest/core/core.go:Box.Get"] {
+			t.Errorf("got %+v, want exactly Box.Get", got)
+		}
+	})
+
+	t.Run("an alias of a basic type has nothing to declare methods on", func(t *testing.T) {
+		_, got, err := w.FindMethods("methtest/core/core.go:Num")
+		if err != nil {
+			t.Fatalf("FindMethods: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("got %+v, want no entries", got)
+		}
+	})
+
+	t.Run("interfaces refused", func(t *testing.T) {
+		// MyIface is the case syntax alone could not detect: a defined type
+		// whose underlying type is an interface, written as a bare ident.
+		for _, target := range []string{
+			"methtest/core/core.go:Iface",
+			"methtest/core/core.go:MyIface",
+		} {
+			if _, _, err := w.FindMethods(target); !errors.Is(err, ErrInvalidSymbol) {
+				t.Errorf("FindMethods(%s) err = %v, want ErrInvalidSymbolKind", target, err)
+			}
+		}
+	})
+
+	t.Run("an adhoc target is refused", func(t *testing.T) {
+		_, _, err := w.FindMethods("methtest/core/ignored.go:AdhocType")
+		if !errors.Is(err, ErrNotTypeChecked) {
+			t.Errorf("err = %v, want ErrNotTypeChecked", err)
+		}
+	})
+
+	t.Run("a non-type target is refused", func(t *testing.T) {
+		_, _, err := w.FindMethods("methtest/core/core.go:Base.PointerMethod")
+		if !errors.Is(err, ErrInvalidSymbol) {
+			t.Errorf("err = %v, want ErrInvalidSymbolKind", err)
+		}
+	})
+
+	t.Run("a non-symbol target is refused", func(t *testing.T) {
+		if _, _, err := w.FindMethods("methtest/core"); !errors.Is(err, ErrSymbolNotFound) {
+			t.Errorf("err = %v, want ErrSymbolNotFound", err)
+		}
+	})
+
+	t.Run("an external target is refused", func(t *testing.T) {
+		if _, _, err := w.FindMethods("fmt/print.go:Println"); !errors.Is(err, ErrPkgNotFound) {
+			t.Errorf("err = %v, want ErrPkgNotFound", err)
+		}
+	})
+}
+
+// TestFindImplementors exercises the real loader: satisfaction is a
+// go/types computation over method sets, not something a hand-built
+// fixture can stand in for.
+func TestFindImplementors(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "p"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module impltest\n\ngo 1.23\n")
+	writeFile(t, filepath.Join(dir, "p", "p.go"),
+		"package p\n\n"+
+			"type Reader interface{ Read() int }\n\n"+
+			"type ByValue struct{}\n\n"+
+			"func (v ByValue) Read() int { return 1 }\n\n"+
+			"type ByPointer struct{}\n\n"+
+			"func (p *ByPointer) Read() int { return 2 }\n\n"+
+			"type Box[T any] struct{ v T }\n\n"+
+			"func (b *Box[T]) Read() int { return 3 }\n\n"+
+			"type Alias = ByValue\n\n"+
+			"type AliasOfReader = Reader\n\n"+
+			"type ReadCloser interface {\n\tRead() int\n\tClose() error\n}\n\n"+
+			"type LiteralAlias = interface{ Read() int }\n\n"+
+			"type NotReader struct{}\n\n"+
+			"type Any interface{}\n")
+	writeFile(t, filepath.Join(dir, "p", "ignored.go"),
+		"//go:build ignore\n\npackage p\n\n"+
+			"type AdhocReader struct{}\n\n"+
+			"func (a AdhocReader) Read() int { return 4 }\n")
+
+	w := NewWorkspace(dir)
+	if err := w.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+
+	const readerTarget = "impltest/p/p.go:Reader"
+
+	foundFor := func(t *testing.T, target string) (string, map[string]bool) {
+		t.Helper()
+		resolved, got, err := w.FindImplementors(target)
+		if err != nil {
+			t.Fatalf("FindImplementors(%s): %v", target, err)
+		}
+		found := make(map[string]bool, len(got))
+		for _, e := range got {
+			found[e.Target] = true
+		}
+		return resolved, found
+	}
+
+	t.Run("value, pointer, generic, alias and interface implementors", func(t *testing.T) {
+		resolved, found := foundFor(t, readerTarget)
+		if resolved != readerTarget {
+			t.Errorf("resolved = %q, want %q", resolved, readerTarget)
+		}
+		for _, want := range []string{
+			"impltest/p/p.go:ByValue",       // value receiver
+			"impltest/p/p.go:ByPointer",     // pointer receiver only
+			"impltest/p/p.go:Box",           // generic, via its pointer form
+			"impltest/p/p.go:Alias",         // another name for ByValue
+			"impltest/p/p.go:ReadCloser",    // a superset interface
+			"impltest/p/p.go:AliasOfReader", // another name for the target
+		} {
+			if !found[want] {
+				t.Errorf("missing %q from %v", want, found)
+			}
+		}
+		if found[readerTarget] {
+			t.Error("the target reported as its own implementor")
+		}
+		if found["impltest/p/p.go:NotReader"] {
+			t.Error("NotReader reported")
+		}
+		if found["impltest/p/p.go:Any"] {
+			t.Error("the empty interface reported")
+		}
+		// Never type-checked, so it has no object to test.
+		if found["impltest/p/ignored.go:AdhocReader"] {
+			t.Error("adhoc AdhocReader reported")
+		}
+	})
+
+	t.Run("querying an alias of the target excludes both names", func(t *testing.T) {
+		resolved, found := foundFor(t, "impltest/p/p.go:AliasOfReader")
+		if resolved != readerTarget {
+			t.Errorf("resolved = %q, want %q", resolved, readerTarget)
+		}
+		if found["impltest/p/p.go:AliasOfReader"] {
+			t.Error("the queried alias reported as its own implementor")
+		}
+		if found[readerTarget] {
+			t.Error("the resolved interface reported as an implementor")
+		}
+		if !found["impltest/p/p.go:ByValue"] {
+			t.Error("ByValue missing when querying through the alias")
+		}
+	})
+
+	t.Run("an alias of an interface literal resolves", func(t *testing.T) {
+		// No named declaration behind it, so nothing to echo.
+		resolved, found := foundFor(t, "impltest/p/p.go:LiteralAlias")
+		if resolved != "" {
+			t.Errorf("resolved = %q, want empty", resolved)
+		}
+		if !found["impltest/p/p.go:ByValue"] || !found["impltest/p/p.go:ByPointer"] {
+			t.Errorf("implementors missing from %v", found)
+		}
+	})
+
+	t.Run("refusals", func(t *testing.T) {
+		for _, tt := range []struct {
+			name   string
+			target string
+			want   error
+		}{
+			{"empty interface", "impltest/p/p.go:Any", ErrInvalidSymbol},
+			{"non-interface type", "impltest/p/p.go:ByValue", ErrInvalidSymbol},
+			{"non-type symbol", "impltest/p/p.go:ByValue.Read", ErrInvalidSymbol},
+			{"adhoc target", "impltest/p/ignored.go:AdhocReader", ErrNotTypeChecked},
+			{"non-symbol target", "impltest/p", ErrSymbolNotFound},
+			{"external target", "io/io.go:Reader", ErrPkgNotFound},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				if _, _, err := w.FindImplementors(tt.target); !errors.Is(err, tt.want) {
+					t.Errorf("err = %v, want %v", err, tt.want)
+				}
+			})
+		}
+	})
 }

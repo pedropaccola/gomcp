@@ -27,7 +27,7 @@ type PackageEntry struct {
 type FileEntryShort struct {
 	TargetEntry
 	FileAccess  string `json:"file_access,omitzero"`
-	TypeChecked *bool  `json:"type_checked,omitempty"`
+	TypeChecked bool   `json:"type_checked"`
 }
 
 type FileEntry struct {

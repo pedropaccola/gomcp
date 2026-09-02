@@ -1,6 +1,7 @@
 package newworkspace
 
 import (
+	"errors"
 	"slices"
 	"testing"
 )
@@ -99,22 +100,25 @@ func TestExternalPackage(t *testing.T) {
 		Files:      map[string]*Syntax{fn.Name: fn},
 	}
 
-	file, ok := ep.FileAt(fn.Name)
-	if !ok || file.Syntax != fn {
-		t.Errorf("FileAt(%q) = %+v, %v, want %v, true", fn.Name, file, ok, fn)
+	file, err := ep.FileAt(fn.Name)
+	if err != nil || file.Syntax != fn {
+		t.Errorf("FileAt(%q) = %+v, %v, want %v, nil", fn.Name, file, err, fn)
 	}
 	if file.Access != AccessRead {
 		t.Errorf("Access = %v, want AccessRead", file.Access)
 	}
-	if !file.IsTypeChecked {
-		t.Error("IsTypeChecked = false, want true")
+	// A dependency is type-checked in its own load session, which the
+	// workspace deliberately discards — so no external file reports as
+	// type-checked, and no finder will resolve objects in one.
+	if file.IsTypeChecked() {
+		t.Error("IsTypeChecked() = true, want false")
 	}
 	if file.Target.ImportPath != "example.com/foo" || file.Target.FileName != fn.Name {
 		t.Errorf("Target = %+v, want ImportPath=example.com/foo FileName=%s", file.Target, fn.Name)
 	}
 
-	if _, ok := ep.FileAt("other.go"); ok {
-		t.Error("FileAt(other.go) found, want not found")
+	if _, err := ep.FileAt("other.go"); !errors.Is(err, ErrFileNotFound) {
+		t.Errorf("FileAt(other.go) err = %v, want ErrFileNotFound", err)
 	}
 
 	pkgTarget := ep.Target()
@@ -137,18 +141,18 @@ func TestInternalPackageFileAt(t *testing.T) {
 	}
 
 	for _, fn := range []*Syntax{prodFile, xtestFile, adhocFile} {
-		file, ok := ip.FileAt(fn.Name)
-		if !ok || file.Syntax != fn {
-			t.Errorf("FileAt(%q) = %+v, %v, want %v, true", fn.Name, file, ok, fn)
+		file, err := ip.FileAt(fn.Name)
+		if err != nil || file.Syntax != fn {
+			t.Errorf("FileAt(%q) = %+v, %v, want %v, nil", fn.Name, file, err, fn)
 		}
 	}
-	if _, ok := ip.FileAt("missing.go"); ok {
-		t.Error("FileAt(missing.go) found, want not found")
+	if _, err := ip.FileAt("missing.go"); !errors.Is(err, ErrFileNotFound) {
+		t.Errorf("FileAt(missing.go) err = %v, want ErrFileNotFound", err)
 	}
 }
 
 func TestInternalPackageIsFileTypeChecked(t *testing.T) {
-	prodFile := parseGoFile(t, "/root/foo/prod.go", "package foo\n")
+	prodFile := parseCheckedGoFile(t, "/root/foo/prod.go", "package foo\n")
 	adhocFile := parseGoFile(t, "/root/foo/adhoc.go", "//go:build ignore\n\npackage foo\n")
 
 	ip := &InternalPackage{
@@ -156,13 +160,13 @@ func TestInternalPackageIsFileTypeChecked(t *testing.T) {
 		ParsedAdhoc: map[string]*Syntax{adhocFile.Name: adhocFile},
 	}
 
-	prod, ok := ip.FileAt(prodFile.Name)
-	if !ok || !prod.IsTypeChecked {
-		t.Errorf("FileAt(prod).IsTypeChecked = %v, ok=%v, want true, true", prod.IsTypeChecked, ok)
+	prod, err := ip.FileAt(prodFile.Name)
+	if err != nil || !prod.IsTypeChecked() {
+		t.Errorf("FileAt(prod).IsTypeChecked() = %v, err=%v, want true, nil", prod.IsTypeChecked(), err)
 	}
-	adhoc, ok := ip.FileAt(adhocFile.Name)
-	if !ok || adhoc.IsTypeChecked {
-		t.Errorf("FileAt(adhoc).IsTypeChecked = %v, ok=%v, want false, true", adhoc.IsTypeChecked, ok)
+	adhoc, err := ip.FileAt(adhocFile.Name)
+	if err != nil || adhoc.IsTypeChecked() {
+		t.Errorf("FileAt(adhoc).IsTypeChecked() = %v, err=%v, want false, nil", adhoc.IsTypeChecked(), err)
 	}
 }
 
@@ -174,13 +178,13 @@ func TestInternalPackageFileAccess(t *testing.T) {
 		Loaded: &LoadedPackages{Prod: &PackageVariant{Files: map[string]*Syntax{normal.Name: normal, generated.Name: generated}}},
 	}
 
-	file, ok := ip.FileAt(normal.Name)
-	if !ok || file.Access != AccessWrite {
-		t.Errorf("FileAt(normal).Access = %v, ok=%v, want AccessWrite, true", file.Access, ok)
+	file, err := ip.FileAt(normal.Name)
+	if err != nil || file.Access != AccessWrite {
+		t.Errorf("FileAt(normal).Access = %v, err=%v, want AccessWrite, nil", file.Access, err)
 	}
-	file, ok = ip.FileAt(generated.Name)
-	if !ok || file.Access != AccessRead {
-		t.Errorf("FileAt(generated).Access = %v, ok=%v, want AccessRead, true", file.Access, ok)
+	file, err = ip.FileAt(generated.Name)
+	if err != nil || file.Access != AccessRead {
+		t.Errorf("FileAt(generated).Access = %v, err=%v, want AccessRead, nil", file.Access, err)
 	}
 }
 
@@ -205,12 +209,11 @@ func TestInternalPackageTarget(t *testing.T) {
 
 func symbolFixtureFile(t *testing.T) File {
 	t.Helper()
-	fn := parseGoFile(t, "/root/foo/bar.go", symbolFixtureSrc)
+	fn := parseCheckedGoFile(t, "/root/foo/bar.go", symbolFixtureSrc)
 	return File{
-		Syntax:        fn,
-		Access:        AccessWrite,
-		IsTypeChecked: true,
-		Target:        Target{ImportPath: "foo", FileName: fn.Name},
+		Syntax: fn,
+		Access: AccessWrite,
+		Target: Target{ImportPath: "foo", FileName: fn.Name},
 	}
 }
 
@@ -256,42 +259,42 @@ func TestFileAllSymbols(t *testing.T) {
 func TestFileSymbolAt(t *testing.T) {
 	file := symbolFixtureFile(t)
 
-	if sym, ok := file.SymbolAt("", "Foo"); !ok || sym.Kind != KindFunc {
-		t.Errorf("SymbolAt(\"\", \"Foo\") = %+v, %v, want KindFunc, true", sym, ok)
+	if sym, err := file.SymbolAt("", "Foo"); err != nil || sym.Kind != KindFunc {
+		t.Errorf("SymbolAt(\"\", \"Foo\") = %+v, %v, want KindFunc, nil", sym, err)
 	}
-	if sym, ok := file.SymbolAt("T", "Bar"); !ok || sym.Kind != KindMethod {
-		t.Errorf("SymbolAt(\"T\", \"Bar\") = %+v, %v, want KindMethod, true", sym, ok)
+	if sym, err := file.SymbolAt("T", "Bar"); err != nil || sym.Kind != KindMethod {
+		t.Errorf("SymbolAt(\"T\", \"Bar\") = %+v, %v, want KindMethod, nil", sym, err)
 	}
-	if _, ok := file.SymbolAt("", "Missing"); ok {
-		t.Error("SymbolAt(\"\", \"Missing\") found, want not found")
+	if _, err := file.SymbolAt("", "Missing"); !errors.Is(err, ErrSymbolNotFound) {
+		t.Errorf("SymbolAt(\"\", \"Missing\") err = %v, want ErrSymbolNotFound", err)
 	}
 }
 
 func TestSymbolSignature(t *testing.T) {
 	file := symbolFixtureFile(t)
 
-	foo, ok := file.SymbolAt("", "Foo")
-	if !ok {
+	foo, err := file.SymbolAt("", "Foo")
+	if err != nil {
 		t.Fatal("Foo not found")
 	}
 	if want := "func Foo(x int) int"; foo.Signature() != want {
 		t.Errorf("Foo.Signature() = %q, want %q", foo.Signature(), want)
 	}
 
-	a, ok := file.SymbolAt("", "A")
-	if !ok {
+	a, err := file.SymbolAt("", "A")
+	if err != nil {
 		t.Fatal("A not found")
 	}
 	if want := "A = 1"; a.Signature() != want {
 		t.Errorf("A.Signature() = %q, want %q", a.Signature(), want)
 	}
 
-	varA, ok := file.SymbolAt("", "a")
-	if !ok {
+	varA, err := file.SymbolAt("", "a")
+	if err != nil {
 		t.Fatal("a not found")
 	}
-	varB, ok := file.SymbolAt("", "b")
-	if !ok {
+	varB, err := file.SymbolAt("", "b")
+	if err != nil {
 		t.Fatal("b not found")
 	}
 	if want := "a, b = 1, 2"; varA.Signature() != want || varB.Signature() != want {
@@ -302,24 +305,24 @@ func TestSymbolSignature(t *testing.T) {
 func TestSymbolSource(t *testing.T) {
 	file := symbolFixtureFile(t)
 
-	foo, ok := file.SymbolAt("", "Foo")
-	if !ok {
+	foo, err := file.SymbolAt("", "Foo")
+	if err != nil {
 		t.Fatal("Foo not found")
 	}
 	if want := "// Foo does a thing.\nfunc Foo(x int) int {\n\treturn x\n}"; foo.Source() != want {
 		t.Errorf("Foo.Source() = %q, want %q", foo.Source(), want)
 	}
 
-	a, ok := file.SymbolAt("", "A")
-	if !ok {
+	a, err := file.SymbolAt("", "A")
+	if err != nil {
 		t.Fatal("A not found")
 	}
 	if want := "// A is one.\n\tA = 1"; a.Source() != want {
 		t.Errorf("A.Source() = %q, want %q", a.Source(), want)
 	}
 
-	b, ok := file.SymbolAt("", "B")
-	if !ok {
+	b, err := file.SymbolAt("", "B")
+	if err != nil {
 		t.Fatal("B not found")
 	}
 	if want := "B = 2"; b.Source() != want {
@@ -330,16 +333,16 @@ func TestSymbolSource(t *testing.T) {
 func TestSymbolDirectives(t *testing.T) {
 	file := symbolFixtureFile(t)
 
-	kind, ok := file.SymbolAt("", "Kind")
-	if !ok {
+	kind, err := file.SymbolAt("", "Kind")
+	if err != nil {
 		t.Fatal("Kind not found")
 	}
 	if want := []string{"go:generate stringer -type=Kind"}; !slices.Equal(kind.Directives(), want) {
 		t.Errorf("Kind.Directives() = %v, want %v", kind.Directives(), want)
 	}
 
-	foo, ok := file.SymbolAt("", "Foo")
-	if !ok {
+	foo, err := file.SymbolAt("", "Foo")
+	if err != nil {
 		t.Fatal("Foo not found")
 	}
 	if want := "Foo does a thing.\n"; foo.Doc() != want {

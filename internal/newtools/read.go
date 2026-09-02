@@ -51,14 +51,6 @@ type ListSymbolsOutput struct {
 	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
 }
 
-// // ListMethodsInput addresses one type to list every method of, across
-// // every file in its package.
-// type ListMethodsInput newmodel.TargetEntry
-
-// // ListMethodsOutput is every method of the addressed type, across every
-// // file in its package.
-// type ListMethodsOutput []newmodel.SymbolEntryShort
-
 // DescribeFilesInput is one or more file targets to describe, all
 // resolved independently.
 type DescribeFilesInput newmodel.TargetEntries
@@ -77,26 +69,31 @@ type DescribeSymbolsOutput struct {
 	Symbols []newmodel.SymbolEntry `json:"symbols"`
 }
 
-// FindSymbolRegexpInput is a Go regular expression matched against each
-// declaration's entire source — doc comment, signature, and body.
-type FindSymbolRegexpInput struct {
-	Regexp string `json:"regexp"`
-}
-
-// FindSymbolRegexpOutput is every declaration whose source matches the
-// regular expression.
-type FindSymbolRegexpOutput struct {
-	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
-}
-
 // FindSymbolImplementorsInput addresses one interface type to find
 // every implementor of.
 type FindSymbolImplementorsInput newmodel.TargetEntry
 
-// FindSymbolImplementorsOutput is every named type satisfying the
-// addressed interface.
+// FindSymbolImplementorsOutput is every declaration naming a type that
+// satisfies the addressed interface. ResolvedAliasTarget names the
+// interface those results were matched against, present only when the
+// addressed target was an alias of it.
 type FindSymbolImplementorsOutput struct {
-	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
+	ResolvedAliasTarget string                      `json:"resolved_alias_target,omitzero"`
+	Symbols             []newmodel.SymbolEntryShort `json:"symbols"`
+}
+
+// FindSymbolMethodsInput addresses one type to find every method
+// declared on it, across every file in its package.
+type FindSymbolMethodsInput newmodel.TargetEntry
+
+// FindSymbolMethodsOutput is every method declared on the addressed
+// type, across every file in its package. ResolvedAliasTarget names the
+// defined type those methods belong to, present only when the addressed
+// target was an alias of it (the one case where the results carry a
+// type name the caller asked for).
+type FindSymbolMethodsOutput struct {
+	ResolvedAliasTarget string                      `json:"resolved_alias_target,omitzero"`
+	Symbols             []newmodel.SymbolEntryShort `json:"symbols"`
 }
 
 // FindSymbolReferencesInput addresses one symbol to find every
@@ -106,6 +103,18 @@ type FindSymbolReferencesInput newmodel.TargetEntry
 // FindSymbolReferencesOutput is every declaration that references the
 // addressed symbol.
 type FindSymbolReferencesOutput struct {
+	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
+}
+
+// FindSymbolRegexpInput is a Go regular expression matched against each
+// declaration's entire source — doc comment, signature, and body.
+type FindSymbolRegexpInput struct {
+	Regexp string `json:"regexp"`
+}
+
+// FindSymbolRegexpOutput is every declaration whose source matches the
+// regular expression.
+type FindSymbolRegexpOutput struct {
 	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
 }
 
@@ -200,5 +209,77 @@ func DescribeSymbols(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[Descr
 			return cmp.Compare(a.Target, b.Target)
 		})
 		return nil, DescribeSymbolsOutput{Symbols: out}, nil
+	}
+}
+
+func FindSymbolImplementors(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[FindSymbolImplementorsInput, FindSymbolImplementorsOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in FindSymbolImplementorsInput) (*mcp.CallToolResult, FindSymbolImplementorsOutput, error) {
+		if in.Target == "" {
+			return nil, FindSymbolImplementorsOutput{}, ErrEmptyInput
+		}
+		resolved, out, err := workspace.FindImplementors(in.Target)
+		if err != nil {
+			return nil, FindSymbolImplementorsOutput{}, err
+		}
+		slices.SortFunc(out, func(a, b newmodel.SymbolEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		res := FindSymbolImplementorsOutput{Symbols: out}
+		if resolved != in.Target {
+			res.ResolvedAliasTarget = resolved
+		}
+		return nil, res, nil
+	}
+}
+
+func FindSymbolMethods(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[FindSymbolMethodsInput, FindSymbolMethodsOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in FindSymbolMethodsInput) (*mcp.CallToolResult, FindSymbolMethodsOutput, error) {
+		if in.Target == "" {
+			return nil, FindSymbolMethodsOutput{}, ErrEmptyInput
+		}
+		resolved, out, err := workspace.FindMethods(in.Target)
+		if err != nil {
+			return nil, FindSymbolMethodsOutput{}, err
+		}
+		slices.SortFunc(out, func(a, b newmodel.SymbolEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		res := FindSymbolMethodsOutput{Symbols: out}
+		if resolved != in.Target {
+			res.ResolvedAliasTarget = resolved
+		}
+		return nil, res, nil
+	}
+}
+
+func FindSymbolReferences(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[FindSymbolReferencesInput, FindSymbolReferencesOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in FindSymbolReferencesInput) (*mcp.CallToolResult, FindSymbolReferencesOutput, error) {
+		if in.Target == "" {
+			return nil, FindSymbolReferencesOutput{}, ErrEmptyInput
+		}
+		out, err := workspace.FindReferences(in.Target)
+		if err != nil {
+			return nil, FindSymbolReferencesOutput{}, err
+		}
+		slices.SortFunc(out, func(a, b newmodel.SymbolEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, FindSymbolReferencesOutput{Symbols: out}, nil
+	}
+}
+
+func FindSymbolRegexp(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[FindSymbolRegexpInput, FindSymbolRegexpOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in FindSymbolRegexpInput) (*mcp.CallToolResult, FindSymbolRegexpOutput, error) {
+		if in.Regexp == "" {
+			return nil, FindSymbolRegexpOutput{}, ErrEmptyInput
+		}
+		out, err := workspace.FindSymbolsMatching(in.Regexp)
+		if err != nil {
+			return nil, FindSymbolRegexpOutput{}, err
+		}
+		slices.SortFunc(out, func(a, b newmodel.SymbolEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, FindSymbolRegexpOutput{Symbols: out}, nil
 	}
 }

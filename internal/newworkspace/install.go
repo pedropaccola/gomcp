@@ -2,7 +2,9 @@ package newworkspace
 
 import (
 	"context"
+	"fmt"
 	"go/ast"
+	"go/types"
 	"strings"
 
 	"github.com/pedropaccola/gomcp/internal/loader"
@@ -73,14 +75,15 @@ func (w *Workspace) InstallInternal(ctx context.Context, patterns ...string) err
 }
 
 // buildFiles builds a Files map keyed by basename from srcPkg's parsed
-// syntax, pairing each file with its own source bytes and diagnostics.
-// fileDiags may be nil — indexing a nil map is safe and yields no
-// diagnostics for every file, which is exactly ExternalPackage's case.
-func (w *Workspace) buildFiles(srcPkg *packages.Package, src map[string][]byte, fileDiags map[string][]FileDiagnostic) map[string]*Syntax {
+// syntax, pairing each file with its own source bytes, type
+// information, and diagnostics. typesInfo may be nil, for a package
+// whose type information the workspace does not retain. fileDiags may
+// be nil.
+func (w *Workspace) buildFiles(srcPkg *packages.Package, src map[string][]byte, typesInfo *types.Info, fileDiags map[string][]FileDiagnostic) map[string]*Syntax {
 	files := make(map[string]*Syntax, len(srcPkg.Syntax))
 	for _, astFile := range srcPkg.Syntax {
 		absPath := w.fset.File(astFile.FileStart).Name()
-		fileSyntax := NewSyntax(absPath, astFile, w.fset, src[absPath], fileDiags[absPath])
+		fileSyntax := NewSyntax(absPath, astFile, w.fset, src[absPath], typesInfo, fileDiags[absPath])
 		files[fileSyntax.Name] = fileSyntax
 	}
 	return files
@@ -126,7 +129,7 @@ func (w *Workspace) buildCompiledGroups(validPkgs map[string]*packages.Package, 
 			}
 			pkgDiags, fileDiags := NewDiagnosticsFromPackageErrors(srcPkg.Errors)
 			variant := &PackageVariant{
-				Files:       w.buildFiles(srcPkg, src, fileDiags),
+				Files:       w.buildFiles(srcPkg, src, srcPkg.TypesInfo, fileDiags),
 				Types:       srcPkg.Types,
 				TypesInfo:   srcPkg.TypesInfo,
 				Diagnostics: pkgDiags,
@@ -166,7 +169,7 @@ func (w *Workspace) buildAdhocGroups(files map[string]*ast.File, meta map[string
 		if parseErr, ok := parseErrs[absPath]; ok {
 			diags = NewDiagnosticsFromParseErrors(parseErr)
 		}
-		fn := NewSyntax(absPath, astFile, w.fset, src[absPath], diags)
+		fn := NewSyntax(absPath, astFile, w.fset, src[absPath], nil, diags)
 		fn.Reason = fileMeta.Reason
 		group.files[fn.Name] = fn
 	}
@@ -208,8 +211,10 @@ func (w *Workspace) installInternalPackages(compiled map[string]*compiledGroup, 
 }
 
 // InstallExternal loads patterns as read-only dependencies, replacing
-// every ExternalPackage the load covers. The caller must already hold
-// mu.Lock() — InstallExternal performs no locking of its own.
+// every ExternalPackage the load covers. Errors when the load produced
+// no installable package at all, since go/packages reports an
+// unresolvable import path as an ordinary package rather than as a
+// failure.
 func (w *Workspace) InstallExternal(ctx context.Context, patterns ...string) error {
 	res, err := loader.Load(loader.Config{
 		Context: ctx,
@@ -220,7 +225,11 @@ func (w *Workspace) InstallExternal(ctx context.Context, patterns ...string) err
 	if err != nil {
 		return err
 	}
-	w.installExternalPackages(w.buildExternalPackages(res.LoadedPkgs, res.Src))
+	builtPkgs := w.buildExternalPackages(res.LoadedPkgs, res.Src)
+	if len(builtPkgs) == 0 {
+		return fmt.Errorf("fail to build a valid external package: %q", strings.Join(patterns, ", "))
+	}
+	w.installExternalPackages(builtPkgs)
 	return nil
 }
 
@@ -234,12 +243,18 @@ func (w *Workspace) installExternalPackages(external map[string]*ExternalPackage
 
 // buildExternalPackages converts every Standard variant into its
 // ExternalPackage, keyed by import path. A dependency's own test
-// variants are never installed, so they're dropped here.
+// variants are never installed, so they're dropped here, as is a
+// pattern that resolved to no Go source at all, which go/packages
+// reports as an ordinary package carrying only an error.
+// Type information is deliberately not retained.
 func (w *Workspace) buildExternalPackages(srcPkgs []*packages.Package, src map[string][]byte) map[string]*ExternalPackage {
 	external := make(map[string]*ExternalPackage)
 	for _, srcPkg := range srcPkgs {
 		if classifyPkgVariant(srcPkg) != Standard {
 			continue
+		}
+		if len(srcPkg.Syntax) == 0 {
+			continue // nothing to read: never installable
 		}
 		modulePath := ""
 		if srcPkg.Module != nil {
@@ -249,7 +264,7 @@ func (w *Workspace) buildExternalPackages(srcPkgs []*packages.Package, src map[s
 			PkgName:    srcPkg.Name,
 			ImportPath: srcPkg.PkgPath,
 			modulePath: modulePath,
-			Files:      w.buildFiles(srcPkg, src, nil),
+			Files:      w.buildFiles(srcPkg, src, nil, nil),
 		}
 	}
 	return external

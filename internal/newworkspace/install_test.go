@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/pedropaccola/gomcp/internal/loader"
+	"golang.org/x/tools/go/packages"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -32,13 +33,9 @@ func TestInstallMergesIgnoredFiles(t *testing.T) {
 		t.Fatalf("InstallInternal: %v", err)
 	}
 
-	pkg, ok := w.internalPkgs["installtest/pkg"]
+	ip, ok := w.internalPkgs["installtest/pkg"]
 	if !ok {
-		t.Fatalf("no Package for installtest/pkg")
-	}
-	ip, ok := pkg.(*InternalPackage)
-	if !ok {
-		t.Fatalf("Package at installtest/pkg is %T, want *InternalPackage", pkg)
+		t.Fatalf("no InternalPackage for installtest/pkg")
 	}
 
 	prod := ip.Loaded.Prod
@@ -48,8 +45,8 @@ func TestInstallMergesIgnoredFiles(t *testing.T) {
 	if len(prod.Files) != 1 {
 		t.Errorf("Prod Files = %d, want 1 (normal.go only)", len(prod.Files))
 	}
-	normal, ok := ip.FileAt("normal.go")
-	if !ok || !normal.IsTypeChecked {
+	normal, err := ip.FileAt("normal.go")
+	if err != nil || !normal.IsTypeChecked() {
 		t.Errorf("normal.go missing or IsTypeChecked=false, want present and true")
 	}
 
@@ -57,11 +54,11 @@ func TestInstallMergesIgnoredFiles(t *testing.T) {
 		t.Errorf("ParsedAdhoc = %d, want 2 (windows_only.go + gen.go)", len(ip.ParsedAdhoc))
 	}
 
-	winOnly, ok := ip.FileAt("windows_only.go")
-	if !ok {
+	winOnly, err := ip.FileAt("windows_only.go")
+	if err != nil {
 		t.Fatal("windows_only.go not in ParsedAdhoc")
 	}
-	if winOnly.IsTypeChecked {
+	if winOnly.IsTypeChecked() {
 		t.Error("windows_only.go IsTypeChecked=true, want false")
 	}
 	if winOnly.Syntax.Ast == nil {
@@ -71,11 +68,11 @@ func TestInstallMergesIgnoredFiles(t *testing.T) {
 		t.Errorf("windows_only.go package name = %q, want pkg", winOnly.Syntax.Ast.Name.Name)
 	}
 
-	gen, ok := ip.FileAt("gen.go")
-	if !ok {
+	gen, err := ip.FileAt("gen.go")
+	if err != nil {
 		t.Fatal("gen.go not in ParsedAdhoc")
 	}
-	if gen.IsTypeChecked {
+	if gen.IsTypeChecked() {
 		t.Error("gen.go IsTypeChecked=true, want false")
 	}
 	if gen.Syntax.Ast.Name.Name != "main" {
@@ -101,13 +98,9 @@ func TestInstallOrphanAdhocPackage(t *testing.T) {
 		t.Fatalf("InstallInternal: %v", err)
 	}
 
-	pkg, ok := w.internalPkgs["orphantest/scratch"]
+	ip, ok := w.internalPkgs["orphantest/scratch"]
 	if !ok {
-		t.Fatalf("no Package for orphantest/scratch")
-	}
-	ip, ok := pkg.(*InternalPackage)
-	if !ok {
-		t.Fatalf("Package at orphantest/scratch is %T, want *InternalPackage", pkg)
+		t.Fatalf("no InternalPackage for orphantest/scratch")
 	}
 	if ip.Loaded.Prod != nil {
 		t.Errorf("Prod = %+v, want nil (no buildable Go source)", ip.Loaded.Prod)
@@ -123,5 +116,38 @@ func TestInstallOrphanAdhocPackage(t *testing.T) {
 	}
 	if scratch.Reason != loader.ReasonModule {
 		t.Errorf("scratch.go Reason = %q, want %q", scratch.Reason, loader.ReasonModule)
+	}
+}
+
+func TestDedupeVariants(t *testing.T) {
+	std := &packages.Package{PkgPath: "example.com/foo", Name: "foo"}
+	internalTest := &packages.Package{PkgPath: "example.com/foo", Name: "foo", ForTest: "example.com/foo"}
+	externalTest := &packages.Package{PkgPath: "example.com/foo_test", Name: "foo_test", ForTest: "example.com/foo"}
+	testBinary := &packages.Package{PkgPath: "example.com/foo.test", Name: "main"}
+
+	// InternalTest must win the PkgPath collision with Standard whichever
+	// order go/packages happens to report them in.
+	orders := map[string][]*packages.Package{
+		"standard first":      {std, testBinary, externalTest, internalTest},
+		"internal test first": {internalTest, externalTest, testBinary, std},
+	}
+	for name, srcPkgs := range orders {
+		t.Run(name, func(t *testing.T) {
+			got := dedupeVariants(srcPkgs)
+			if len(got) != 2 {
+				t.Fatalf("dedupeVariants = %d entries, want 2 (test binary dropped): %+v", len(got), got)
+			}
+			if got["example.com/foo"] != internalTest {
+				t.Errorf("example.com/foo = %+v, want the InternalTest variant", got["example.com/foo"])
+			}
+			// ExternalTest carries its own "_test" PkgPath, so it never
+			// collides and is never dropped.
+			if got["example.com/foo_test"] != externalTest {
+				t.Errorf("example.com/foo_test = %+v, want the ExternalTest variant", got["example.com/foo_test"])
+			}
+			if _, ok := got["example.com/foo.test"]; ok {
+				t.Error("test binary was kept, want dropped")
+			}
+		})
 	}
 }
