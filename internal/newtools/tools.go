@@ -72,6 +72,12 @@ func Register(server *mcp.Server, workspace *newworkspace.Workspace) {
 		Annotations: reads("Find Symbol Implementors"),
 		Description: "Find every declaration that satisfies the interface at a target. Requires a symbol target of kind type, whose underlying type is a non-empty interface, in a type-checked file. " + noDepNote,
 	}, FindSymbolImplementors(workspace))
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "diagnostics_workspace",
+		Annotations: reads("Diagnostics Workspace"),
+		Description: "Report every problem currently recorded across the workspace in full. Each is reported at the narrowest target it can be attributed to: the symbol whose declaration contains it, its file, or its package for problems carrying no position. " + noDepNote,
+	}, DiagnosticsWorkspace(workspace))
 }
 
 // reads annotates a read-only tool: the workspace is a closed world, and

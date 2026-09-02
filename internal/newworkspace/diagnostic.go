@@ -20,26 +20,40 @@ const (
 	DiagType
 )
 
-// Diagnostic is the common shape every problem report shares — what
-// kind of problem it is and its message.
-type Diagnostic struct {
-	Kind DiagKind
-	Msg  string
+func (dk DiagKind) String() string {
+	names := map[DiagKind]string{
+		DiagUnknown: "unknown",
+		DiagList:    "list",
+		DiagParse:   "parse",
+		DiagType:    "type",
+	}
+	return names[dk]
 }
 
 // PackageDiagnostic reports a problem with a package as a whole: a
 // build-configuration or list-level failure, or one propagated from a
-// broken dependency. Has no parseable position.
+// broken dependency. Carries no position, because nothing narrower than
+// the package is known.
 type PackageDiagnostic struct {
-	Diagnostic
+	Kind DiagKind
+	Msg  string
 }
 
-// FileDiagnostic reports a problem positioned within one file: a
-// parse or type-checking error with a real, resolved location.
+// FileDiagnostic reports a problem positioned within one file: a parse
+// or type-checking error with a real, resolved location.
 type FileDiagnostic struct {
-	Diagnostic
+	Kind DiagKind
+	Msg  string
 	Line int
 	Col  int
+}
+
+// Diagnostic is a problem report resolved to the narrowest target it can
+// be attributed to.
+type Diagnostic struct {
+	Target Target
+	Kind   DiagKind
+	Msg    string
 }
 
 // diagKindOf translates a packages.ErrorKind into our own DiagKind
@@ -67,34 +81,36 @@ func NewDiagnosticsFromPackageErrors(errs []packages.Error) (pkg []PackageDiagno
 	for _, e := range errs {
 		kind := diagKindOf(e.Kind)
 		if kind == DiagList || kind == DiagUnknown {
-			pkg = append(pkg, PackageDiagnostic{Diagnostic{Kind: kind, Msg: e.Msg}})
+			pkg = append(pkg, PackageDiagnostic{Kind: kind, Msg: e.Msg})
 			continue
 		}
 		path, line, col := parseErrorPos(e.Pos)
 		files[path] = append(files[path], FileDiagnostic{
-			Diagnostic: Diagnostic{Kind: kind, Msg: e.Msg},
-			Line:       line,
-			Col:        col,
+			Kind: kind,
+			Msg:  e.Msg,
+			Line: line,
+			Col:  col,
 		})
 	}
 	return pkg, files
 }
 
 // NewDiagnosticsFromParseErrors converts one file's own parse error
-// (usually a scanner.ErrorList), into its FileDianostic entries.
+// (usually a scanner.ErrorList), into its FileDiagnostic entries.
 func NewDiagnosticsFromParseErrors(err error) []FileDiagnostic {
 	if errList, ok := errors.AsType[scanner.ErrorList](err); ok {
 		diags := make([]FileDiagnostic, 0, len(errList))
 		for _, e := range errList {
 			diags = append(diags, FileDiagnostic{
-				Diagnostic: Diagnostic{Kind: DiagParse, Msg: e.Msg},
-				Line:       e.Pos.Line,
-				Col:        e.Pos.Column,
+				Kind: DiagParse,
+				Msg:  e.Msg,
+				Line: e.Pos.Line,
+				Col:  e.Pos.Column,
 			})
 		}
 		return diags
 	}
-	return []FileDiagnostic{{Diagnostic: Diagnostic{Kind: DiagParse, Msg: err.Error()}}}
+	return []FileDiagnostic{{Kind: DiagParse, Msg: err.Error()}}
 }
 
 // parseErrorPos parses a packages.Error's own "file:line:col" (or

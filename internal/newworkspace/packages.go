@@ -147,6 +147,21 @@ type InternalPackage struct {
 	ParsedAdhoc map[string]*Syntax // keyed by basename
 }
 
+// AllDiagnostics returns every diagnostic recorded for ip: its own
+// position-less package problems, then each file's.
+func (ip *InternalPackage) AllDiagnostics() []Diagnostic {
+	var diags []Diagnostic
+	for _, variant := range ip.Loaded.collectVariants() {
+		for _, diag := range variant.Diagnostics {
+			diags = append(diags, Diagnostic{Target: ip.Target(), Kind: diag.Kind, Msg: diag.Msg})
+		}
+	}
+	for _, file := range ip.AllFiles() {
+		diags = append(diags, file.Diagnostics()...)
+	}
+	return diags
+}
+
 func (ip *InternalPackage) AllFiles() []File {
 	var files []File
 	for _, variant := range ip.Loaded.collectVariants() {
@@ -291,6 +306,22 @@ func (f *File) AllSymbols() []Symbol {
 	return symbols
 }
 
+// Diagnostics returns f's own diagnostics, each targeted at the symbol
+// whose declaration contains it, or at f when it falls outside them
+// all. Scoping by sourceNode means a grouped const member is matched on
+// its own spec's span, never on a sibling's.
+func (f *File) Diagnostics() []Diagnostic {
+	var diags []Diagnostic
+	for _, diag := range f.Syntax.Diagnostics {
+		target := f.Target
+		if sym, err := f.symbolAtLine(diag.Line); err == nil {
+			target = sym.Target
+		}
+		diags = append(diags, Diagnostic{Target: target, Kind: diag.Kind, Msg: diag.Msg})
+	}
+	return diags
+}
+
 func (f *File) Directives() []string {
 	var directives []string
 	for _, commentGroup := range f.Syntax.Ast.Comments {
@@ -322,6 +353,21 @@ func (f *File) IsTypeChecked() bool { return f.Syntax.TypesInfo != nil }
 func (f *File) SymbolAt(recv, name string) (Symbol, error) {
 	for _, sym := range f.AllSymbols() {
 		if sym.Target.SymbolRecv == recv && sym.Target.SymbolName == name {
+			return sym, nil
+		}
+	}
+	return Symbol{}, ErrSymbolNotFound
+}
+
+// symbolAtLine returns the symbol whose declaration spans line, or
+// ErrSymbolNotFound when the line falls outside every declaration — an
+// import block, the package clause, or a floating comment.
+func (f *File) symbolAtLine(line int) (Symbol, error) {
+	for _, sym := range f.AllSymbols() {
+		node := sym.sourceNode()
+		start := f.Syntax.FileSet.Position(node.Pos()).Line
+		end := f.Syntax.FileSet.Position(node.End()).Line
+		if line >= start && line <= end {
 			return sym, nil
 		}
 	}

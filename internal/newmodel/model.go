@@ -1,12 +1,5 @@
 package newmodel
 
-const (
-	DiagUnknown DiagKind = "unknown"
-	DiagList             = "list"
-	DiagParse            = "parse"
-	DiagType             = "type"
-)
-
 type TargetEntry struct {
 	Target string `json:"target"`
 }
@@ -50,15 +43,11 @@ type SymbolEntry struct {
 	Error      string   `json:"error,omitzero"`
 }
 
-// DiagKind classifies a diagnostic's origin.
-type DiagKind string
-
-// DiagnosticEntry is one problem located at a target — a package, file,
-// or symbol — resolved on demand from its stored position, never
-// cached. Likely reused by edit tools to report the diagnostics a
-// mutation caused.
+// DiagnosticEntry is one problem located at a target: a package, file,
+// or symbol. Resolved from its stored position. Carries no position of
+// its own: the target names the declaration to fix.
 type DiagnosticEntry struct {
 	TargetEntry
-	DiagKind DiagKind `json:"diag_kind"`
-	Message  string   `json:"message"`
+	DiagKind string `json:"diag_kind"`
+	Message  string `json:"message"`
 }

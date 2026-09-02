@@ -415,6 +415,27 @@ func (w *Workspace) FindSymbolsMatching(pattern string) ([]newmodel.SymbolEntryS
 	return entries, nil
 }
 
+// Diagnostics returns every problem currently recorded across the
+// workspace, each at the narrowest target it can be attributed to: a
+// symbol where the position falls inside a declaration, its file
+// otherwise, and the package itself for problems carrying no position.
+func (w *Workspace) Diagnostics() []newmodel.DiagnosticEntry {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	var entries []newmodel.DiagnosticEntry
+	for _, pkg := range w.internalPkgs {
+		for _, diag := range pkg.AllDiagnostics() {
+			entries = append(entries, newmodel.DiagnosticEntry{
+				Target:   diag.Target.RenderSymbol(),
+				DiagKind: diag.Kind.String(),
+				Message:  diag.Msg,
+			})
+		}
+	}
+	return entries
+}
+
 // resolvePackage looks up target, consulting externalPkgs only when
 // includeExternal is set.
 func (w *Workspace) resolvePackage(target Target, includeExternal bool) (Package, error) {

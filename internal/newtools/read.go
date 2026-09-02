@@ -283,3 +283,17 @@ func FindSymbolRegexp(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[Find
 		return nil, FindSymbolRegexpOutput{Symbols: out}, nil
 	}
 }
+
+func DiagnosticsWorkspace(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[DiagnosticsWorkspaceInput, DiagnosticsWorkspaceOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, _ DiagnosticsWorkspaceInput) (*mcp.CallToolResult, DiagnosticsWorkspaceOutput, error) {
+		out := workspace.Diagnostics()
+		slices.SortFunc(out, func(a, b newmodel.DiagnosticEntry) int {
+			// Two cmps: many diagnostics share one target, message is the tiebreaker.
+			if c := cmp.Compare(a.Target, b.Target); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Message, b.Message)
+		})
+		return nil, DiagnosticsWorkspaceOutput{Diagnostics: out}, nil
+	}
+}

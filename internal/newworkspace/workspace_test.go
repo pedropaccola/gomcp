@@ -3,9 +3,11 @@ package newworkspace
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pedropaccola/gomcp/internal/newmodel"
@@ -777,6 +779,129 @@ func TestFindImplementors(t *testing.T) {
 					t.Errorf("err = %v, want %v", err, tt.want)
 				}
 			})
+		}
+	})
+}
+
+// TestWorkspaceDiagnostics exercises the real loader: every diagnostic
+// reported here is produced by go/packages at install time, and the
+// positions attribution depends on are its own.
+func TestWorkspaceDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"broken", "badimport", "badconstraint", "clean"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module diagtest\n\ngo 1.23\n")
+	writeFile(t, filepath.Join(dir, "broken", "broken.go"),
+		"package broken\n\n"+
+			"func InBody() {\n\tvar x int = \"nope\"\n\t_ = x\n}\n\n"+
+			"var AtPackageScope int = \"nope\"\n\n"+
+			"const (\n\tGood = 1\n\tBad  int = \"nope\"\n)\n\n"+
+			"func Untouched() {}\n")
+	writeFile(t, filepath.Join(dir, "badimport", "badimport.go"),
+		"package badimport\n\nimport \"diagtest/nosuchpkg\"\n\nvar _ = nosuchpkg.X\n")
+	// A malformed build line is one of the few problems go/packages
+	// reports with no position at all, so it can only land on its package.
+	writeFile(t, filepath.Join(dir, "badconstraint", "badconstraint.go"),
+		"//go:build ???\n\npackage badconstraint\n")
+	writeFile(t, filepath.Join(dir, "clean", "clean.go"), "package clean\n\nfunc Fine() {}\n")
+	writeFile(t, filepath.Join(dir, "clean", "ignored.go"),
+		"//go:build ignore\n\npackage clean\n\nfunc Broken( {}\n")
+
+	w := NewWorkspace(dir)
+	if err := w.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+
+	got := w.Diagnostics()
+	byTarget := make(map[string][]newmodel.DiagnosticEntry, len(got))
+	for _, e := range got {
+		byTarget[e.Target] = append(byTarget[e.Target], e)
+	}
+
+	t.Run("attributed to the declaration containing them", func(t *testing.T) {
+		for _, want := range []struct{ target, kind string }{
+			{"diagtest/broken/broken.go:InBody", "type"},
+			{"diagtest/broken/broken.go:AtPackageScope", "type"},
+			{"diagtest/broken/broken.go:Bad", "type"},
+		} {
+			entries := byTarget[want.target]
+			if len(entries) == 0 {
+				t.Errorf("no diagnostic at %q; have %v", want.target, slices.Sorted(maps.Keys(byTarget)))
+				continue
+			}
+			if entries[0].DiagKind != want.kind {
+				t.Errorf("%s kind = %q, want %q", want.target, entries[0].DiagKind, want.kind)
+			}
+		}
+	})
+
+	t.Run("a grouped const member is not attributed to its sibling", func(t *testing.T) {
+		if len(byTarget["diagtest/broken/broken.go:Good"]) != 0 {
+			t.Errorf("sibling const Good carries a diagnostic: %+v", byTarget["diagtest/broken/broken.go:Good"])
+		}
+	})
+
+	t.Run("a healthy declaration carries none", func(t *testing.T) {
+		if len(byTarget["diagtest/broken/broken.go:Untouched"]) != 0 {
+			t.Errorf("Untouched carries a diagnostic: %+v", byTarget["diagtest/broken/broken.go:Untouched"])
+		}
+	})
+
+	t.Run("a problem outside every declaration falls back to its file", func(t *testing.T) {
+		// The bad import sits above the first declaration.
+		if len(byTarget["diagtest/badimport/badimport.go"]) == 0 {
+			t.Errorf("no file-level diagnostic for badimport; have %v", slices.Sorted(maps.Keys(byTarget)))
+		}
+	})
+
+	t.Run("a position-less problem falls back to its package", func(t *testing.T) {
+		entries := byTarget["diagtest/badconstraint"]
+		if len(entries) == 0 {
+			t.Fatalf("no package-level diagnostic for badconstraint; have %v", slices.Sorted(maps.Keys(byTarget)))
+		}
+		if entries[0].DiagKind != "list" {
+			t.Errorf("kind = %q, want list", entries[0].DiagKind)
+		}
+	})
+
+	t.Run("an adhoc parse error is reported", func(t *testing.T) {
+		var found bool
+		for target, entries := range byTarget {
+			if !strings.HasPrefix(target, "diagtest/clean/ignored.go") {
+				continue
+			}
+			found = true
+			if entries[0].DiagKind != "parse" {
+				t.Errorf("%s kind = %q, want parse", target, entries[0].DiagKind)
+			}
+		}
+		if !found {
+			t.Errorf("adhoc parse error not reported; have %v", slices.Sorted(maps.Keys(byTarget)))
+		}
+	})
+
+	t.Run("a clean package contributes nothing", func(t *testing.T) {
+		for _, target := range []string{"diagtest/clean", "diagtest/clean/clean.go", "diagtest/clean/clean.go:Fine"} {
+			if len(byTarget[target]) != 0 {
+				t.Errorf("%s carries a diagnostic: %+v", target, byTarget[target])
+			}
+		}
+	})
+
+	t.Run("repeated calls agree once sorted", func(t *testing.T) {
+		sortEntries := func(entries []newmodel.DiagnosticEntry) []string {
+			keys := make([]string, 0, len(entries))
+			for _, e := range entries {
+				keys = append(keys, e.Target+"\x00"+e.Message)
+			}
+			slices.Sort(keys)
+			return keys
+		}
+		if !slices.Equal(sortEntries(w.Diagnostics()), sortEntries(w.Diagnostics())) {
+			t.Error("two calls disagree")
 		}
 	})
 }
