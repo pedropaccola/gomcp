@@ -368,12 +368,18 @@ func TestPackageModulePath(t *testing.T) {
 		t.Errorf("InternalPackage.ModulePath() = %q, want example.com", got)
 	}
 
+	// An adhoc-only package carries a module path like any other: the
+	// loader resolves one for every reason it can produce.
 	scratch := parseGoFile(t, "/root/baz/scratch.go", "//go:build ignore\n\npackage baz\n")
-	adhocOnly, err := NewInternalPackage("example.com/baz", "", "/root/baz", nil, nil, map[string]*Syntax{scratch.Name: scratch})
+	adhocOnly, err := NewInternalPackage("example.com/baz", "example.com", "/root/baz", nil, nil, map[string]*Syntax{scratch.Name: scratch})
 	if err != nil {
 		t.Fatalf("NewInternalPackage: %v", err)
 	}
-	if got := adhocOnly.ModulePath(); got != "" {
-		t.Errorf("adhoc-only InternalPackage.ModulePath() = %q, want empty", got)
+	if got := adhocOnly.ModulePath(); got != "example.com" {
+		t.Errorf("adhoc-only InternalPackage.ModulePath() = %q, want example.com", got)
+	}
+
+	if _, err := NewInternalPackage("example.com/nomod", "", "/root/nomod", prod, nil, nil); err == nil {
+		t.Error("NewInternalPackage accepted an empty module path, want refusal")
 	}
 }

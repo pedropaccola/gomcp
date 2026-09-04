@@ -252,6 +252,9 @@ func NewInternalPackage(importPath, modulePath, dirPath string, prod, xtest *Pac
 	if prod == nil && xtest == nil && len(adhoc) == 0 {
 		return nil, fmt.Errorf("internal package needs at least one of prod, xtest, or adhoc")
 	}
+	if modulePath == "" {
+		return nil, fmt.Errorf("internal package %q has no module path", importPath)
+	}
 	return &InternalPackage{
 		ImportPath:  importPath,
 		modulePath:  modulePath,

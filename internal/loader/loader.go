@@ -17,7 +17,6 @@ import (
 
 const (
 	ReasonSibling AdhocReason = "sibling" // shares a directory with an already-compiled package
-	ReasonVendor  AdhocReason = "vendor"  // derived by stripping a vendor/ prefix
 	ReasonReplace AdhocReason = "replace" // derived from a go.mod/go.work replace directive
 	ReasonModule  AdhocReason = "module"  // derived by walking up to the nearest go.mod
 )
@@ -43,6 +42,7 @@ type Config struct {
 type FileMeta struct {
 	DirPath    string
 	ImportPath string
+	ModulePath string
 	Reason     AdhocReason
 }
 
@@ -66,16 +66,23 @@ type Result struct {
 	AdhocParseErrors map[string]error
 }
 
+// packageIdentity is the pair of paths that locate a package: its own
+// import path, and the module containing it.
+type packageIdentity struct {
+	importPath string
+	modulePath string
+}
+
 // adhocResolver holds the transient state needed to discover every file
 // go/packages didn't already compile, and to resolve each one's own
 // import path.
 type adhocResolver struct {
 	cfg                     Config
-	alreadyResolvedFiles    map[string]bool   // absPath -> already compiled by go/packages
-	dirToImportPath         map[string]string // compiled dir -> its import path
-	dirToModulePath         map[string]string // dir containing a go.mod -> its module path
-	dirToReplacedImportPath map[string]string // absolute replace-target dir -> the import path it replaces
-	candidateFiles          map[string]bool   // every .go file found that go/packages didn't already compile
+	alreadyResolvedFiles    map[string]bool            // absPath -> already compiled by go/packages
+	dirToCompiledDir        map[string]packageIdentity // compiled dir -> its package's identity
+	dirToModulePath         map[string]string          // dir containing a go.mod -> its module path
+	dirToReplacedModulePath map[string]string          // absolute replace-target dir -> the module path it replaces
+	candidateFiles          map[string]bool            // every .go file found that go/packages didn't already compile
 }
 
 // discover walks every directory patterns names, collecting every .go
@@ -115,6 +122,9 @@ func (ar *adhocResolver) discover(patterns []string) error {
 // already compiled is queued for adhoc resolution, everything else is
 // ignored.
 func (ar *adhocResolver) visitFile(absPath string) {
+	if isVendored(absPath) {
+		return
+	}
 	switch filepath.Base(absPath) {
 	case "go.mod":
 		ar.mapGoMod(absPath)
@@ -126,6 +136,17 @@ func (ar *adhocResolver) visitFile(absPath string) {
 	if strings.HasSuffix(absPath, ".go") && !ar.alreadyResolvedFiles[absPath] {
 		ar.candidateFiles[absPath] = true
 	}
+}
+
+// isVendored reports whether absPath lies under a vendor directory, at
+// any depth, matching what "./..." itself excludes.
+func isVendored(absPath string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(absPath), "/") {
+		if seg == "vendor" {
+			return true
+		}
+	}
+	return false
 }
 
 // mapGoMod parses absPath's own go.mod, recording its module path and
@@ -148,7 +169,7 @@ func (ar *adhocResolver) mapGoMod(absPath string) {
 			continue // replaced by another module, not a local directory
 		}
 		target := filepath.Clean(filepath.Join(modDir, rep.New.Path))
-		ar.dirToReplacedImportPath[target] = rep.Old.Path
+		ar.dirToReplacedModulePath[target] = rep.Old.Path
 	}
 }
 
@@ -169,7 +190,7 @@ func (ar *adhocResolver) mapGoWork(absPath string) {
 			continue
 		}
 		target := filepath.Clean(filepath.Join(workDir, rep.New.Path))
-		ar.dirToReplacedImportPath[target] = rep.Old.Path
+		ar.dirToReplacedModulePath[target] = rep.Old.Path
 	}
 	for _, use := range f.Use {
 		useDir := filepath.Clean(filepath.Join(workDir, use.Path))
@@ -221,24 +242,22 @@ func (ar *adhocResolver) resolveImportPath(absPath string) FileMeta {
 	dir := filepath.Dir(absPath)
 	meta := FileMeta{DirPath: dir}
 
-	if importPath, ok := ar.dirToImportPath[dir]; ok {
-		meta.ImportPath = importPath
+	if identity, ok := ar.dirToCompiledDir[dir]; ok {
+		meta.ImportPath = identity.importPath
+		meta.ModulePath = identity.modulePath
 		meta.Reason = ReasonSibling
 		return meta
 	}
-	if importPath, ok := vendorImportPath(absPath); ok {
-		meta.ImportPath = importPath
-		meta.Reason = ReasonVendor
-		return meta
-	}
-	if importPath, ok := ar.replaceImportPath(dir); ok {
-		meta.ImportPath = importPath
+	if identity, ok := ar.replaceImportPath(dir); ok {
+		meta.ImportPath = identity.importPath
+		meta.ModulePath = identity.modulePath
 		meta.Reason = ReasonReplace
 		return meta
 	}
 	meta.Reason = ReasonModule
-	if importPath, ok := ar.moduleImportPath(dir); ok {
-		meta.ImportPath = importPath
+	if identity, ok := ar.moduleImportPath(dir); ok {
+		meta.ImportPath = identity.importPath
+		meta.ModulePath = identity.modulePath
 		return meta
 	}
 	meta.ImportPath = filepath.Base(dir)
@@ -247,33 +266,41 @@ func (ar *adhocResolver) resolveImportPath(absPath string) FileMeta {
 
 // replaceImportPath reports the import path a replace directive assigns
 // to dir, if dir is or is nested under some replace target directory.
-func (ar *adhocResolver) replaceImportPath(dir string) (string, bool) {
-	for targetDir, importPath := range ar.dirToReplacedImportPath {
+// The directive names a module, so dir's own relative position joins
+// onto it exactly as it does for the enclosing-go.mod walk.
+func (ar *adhocResolver) replaceImportPath(dir string) (packageIdentity, bool) {
+	for targetDir, modulePath := range ar.dirToReplacedModulePath {
 		if dir == targetDir {
-			return importPath, true
+			return packageIdentity{importPath: modulePath, modulePath: modulePath}, true
 		}
 		if rel, err := filepath.Rel(targetDir, dir); err == nil && !strings.HasPrefix(rel, "..") {
-			return path.Join(importPath, filepath.ToSlash(rel)), true
+			return packageIdentity{
+				importPath: path.Join(modulePath, filepath.ToSlash(rel)),
+				modulePath: modulePath,
+			}, true
 		}
 	}
-	return "", false
+	return packageIdentity{}, false
 }
 
 // moduleImportPath walks up from dir to the nearest go.mod recorded in
 // dirToModulePath, joining dir's own relative position onto that
 // module's path.
-func (ar *adhocResolver) moduleImportPath(dir string) (string, bool) {
+func (ar *adhocResolver) moduleImportPath(dir string) (packageIdentity, bool) {
 	for curr := dir; ; {
 		if modPath, ok := ar.dirToModulePath[curr]; ok {
 			rel, err := filepath.Rel(curr, dir)
 			if err != nil || rel == "." {
-				return modPath, true
+				return packageIdentity{importPath: modPath, modulePath: modPath}, true
 			}
-			return path.Join(modPath, filepath.ToSlash(rel)), true
+			return packageIdentity{
+				importPath: path.Join(modPath, filepath.ToSlash(rel)),
+				modulePath: modPath,
+			}, true
 		}
 		parent := filepath.Dir(curr)
 		if parent == curr {
-			return "", false
+			return packageIdentity{}, false
 		}
 		curr = parent
 	}
@@ -293,6 +320,9 @@ func (ar *adhocResolver) walkRecursivePattern(dir string) error {
 		default:
 		}
 		if d.IsDir() {
+			if d.Name() == "vendor" {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if _, ok := ar.cfg.Overlay[absPath]; ok {
@@ -408,31 +438,18 @@ func isSubpath(base, target string) bool {
 	return !strings.HasPrefix(rel, "..")
 }
 
-// vendorImportPath derives absPath's import path from the vendor/
-// convention: everything between the last "/vendor/" segment and the
-// file's own directory is the vendored package's import path.
-func vendorImportPath(absPath string) (string, bool) {
-	slashPath := filepath.ToSlash(absPath)
-	idx := strings.LastIndex(slashPath, "/vendor/")
-	if idx == -1 {
-		return "", false
-	}
-	rest, _ := strings.CutPrefix(slashPath[idx:], "/vendor/")
-	return path.Dir(rest), true
-}
-
 // NewAdhocResolver seeds an adhocResolver from srcPkgs' own already-compiled
 // files and directories, so discover/resolve never re-examine what
 // go/packages already settled. The synthetic go-test binary variant
 // (Name="main", PkgPath="foo.test") is skipped when seeding
-// dirToImportPath.
+// dirToCompiledDir.
 func NewAdhocResolver(cfg Config, srcPkgs []*packages.Package) *adhocResolver {
 	r := &adhocResolver{
 		cfg:                     cfg,
 		alreadyResolvedFiles:    make(map[string]bool),
-		dirToImportPath:         make(map[string]string),
+		dirToCompiledDir:        make(map[string]packageIdentity),
 		dirToModulePath:         make(map[string]string),
-		dirToReplacedImportPath: make(map[string]string),
+		dirToReplacedModulePath: make(map[string]string),
 		candidateFiles:          make(map[string]bool),
 	}
 	for _, srcPkg := range srcPkgs {
@@ -446,7 +463,11 @@ func NewAdhocResolver(cfg Config, srcPkgs []*packages.Package) *adhocResolver {
 		if srcPkg.ForTest != "" {
 			importPath = srcPkg.ForTest
 		}
-		r.dirToImportPath[srcPkg.Dir] = importPath
+		modulePath := ""
+		if srcPkg.Module != nil {
+			modulePath = srcPkg.Module.Path
+		}
+		r.dirToCompiledDir[srcPkg.Dir] = packageIdentity{importPath: importPath, modulePath: modulePath}
 	}
 	return r
 }

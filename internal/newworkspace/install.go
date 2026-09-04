@@ -50,6 +50,7 @@ type compiledGroup struct {
 
 type adhocGroup struct {
 	importPath string
+	modulePath string
 	dirPath    string
 	files      map[string]*Syntax
 }
@@ -162,7 +163,12 @@ func (w *Workspace) buildAdhocGroups(files map[string]*ast.File, meta map[string
 		fileMeta := meta[absPath]
 		group, ok := byDir[fileMeta.DirPath]
 		if !ok {
-			group = &adhocGroup{importPath: fileMeta.ImportPath, dirPath: fileMeta.DirPath, files: make(map[string]*Syntax)}
+			group = &adhocGroup{
+				importPath: fileMeta.ImportPath,
+				modulePath: fileMeta.ModulePath,
+				dirPath:    fileMeta.DirPath,
+				files:      make(map[string]*Syntax),
+			}
 			byDir[fileMeta.DirPath] = group
 		}
 		var diags []FileDiagnostic
@@ -200,11 +206,14 @@ func (w *Workspace) installInternalPackages(compiled map[string]*compiledGroup, 
 			if importPath == "" {
 				importPath = a.importPath
 			}
+			if modulePath == "" {
+				modulePath = a.modulePath
+			}
 		}
 
 		ip, err := NewInternalPackage(importPath, modulePath, dirPath, prod, xtest, adhocFiles)
 		if err != nil {
-			continue // unreachable: dirs only holds keys backed by at least one group
+			continue
 		}
 		w.internalPkgs[importPath] = ip
 	}

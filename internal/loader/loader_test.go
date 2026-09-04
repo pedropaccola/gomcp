@@ -67,6 +67,9 @@ func TestLoadResolvesIgnoredFiles(t *testing.T) {
 			if meta.ImportPath != "ignoretest/pkg" || meta.Reason != ReasonSibling {
 				t.Errorf("meta = %+v, want ImportPath=ignoretest/pkg Reason=sibling", meta)
 			}
+			if meta.ModulePath != "ignoretest" {
+				t.Errorf("meta.ModulePath = %q, want ignoretest", meta.ModulePath)
+			}
 		})
 	}
 }
@@ -112,9 +115,15 @@ func TestLoadOrphanAdhocDirectory(t *testing.T) {
 	if meta.ImportPath != "orphantest/scratch" || meta.Reason != ReasonModule {
 		t.Errorf("meta = %+v, want ImportPath=orphantest/scratch Reason=module", meta)
 	}
+	if meta.ModulePath != "orphantest" {
+		t.Errorf("meta.ModulePath = %q, want orphantest", meta.ModulePath)
+	}
 }
 
-func TestLoadVendorConvention(t *testing.T) {
+// TestLoadSkipsVendoredFiles pins that vendored code never enters the
+// workspace as adhoc source. It is a dependency, reached on demand as
+// an external package; "./..." excludes it and so does discovery.
+func TestLoadSkipsVendoredFiles(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "go.mod"), "module vendortest\n\ngo 1.23\n")
 	writeFile(t, filepath.Join(dir, "pkg", "normal.go"), "package pkg\n\nconst Normal = 1\n")
@@ -126,12 +135,11 @@ func TestLoadVendorConvention(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	meta, ok := result.AdhocMeta[absPath]
-	if !ok {
-		t.Fatal("vendor/example.com/foo/bar.go never resolved")
+	if _, ok := result.AdhocMeta[absPath]; ok {
+		t.Error("vendor/example.com/foo/bar.go was discovered, want excluded")
 	}
-	if meta.ImportPath != "example.com/foo" || meta.Reason != ReasonVendor {
-		t.Errorf("meta = %+v, want ImportPath=example.com/foo Reason=vendor", meta)
+	if _, ok := result.AdhocFiles[absPath]; ok {
+		t.Error("vendor/example.com/foo/bar.go was parsed, want excluded")
 	}
 }
 
@@ -152,6 +160,9 @@ func TestLoadReplaceDirective(t *testing.T) {
 	}
 	if meta.ImportPath != "local/thing" || meta.Reason != ReasonReplace {
 		t.Errorf("meta = %+v, want ImportPath=local/thing Reason=replace", meta)
+	}
+	if meta.ModulePath != "local/thing" {
+		t.Errorf("meta.ModulePath = %q, want local/thing", meta.ModulePath)
 	}
 }
 
