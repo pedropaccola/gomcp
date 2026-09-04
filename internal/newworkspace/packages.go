@@ -311,7 +311,7 @@ func (f *File) AllSymbols() []Symbol {
 
 // Diagnostics returns f's own diagnostics, each targeted at the symbol
 // whose declaration contains it, or at f when it falls outside them
-// all. Scoping by sourceNode means a grouped const member is matched on
+// all. Scoping by specOrDecl means a grouped const member is matched on
 // its own spec's span, never on a sibling's.
 func (f *File) Diagnostics() []Diagnostic {
 	var diags []Diagnostic
@@ -367,7 +367,7 @@ func (f *File) SymbolAt(recv, name string) (Symbol, error) {
 // import block, the package clause, or a floating comment.
 func (f *File) symbolAtLine(line int) (Symbol, error) {
 	for _, sym := range f.AllSymbols() {
-		node := sym.sourceNode()
+		node := sym.specOrDecl()
 		start := f.Syntax.FileSet.Position(node.Pos()).Line
 		end := f.Syntax.FileSet.Position(node.End()).Line
 		if line >= start && line <= end {
@@ -452,7 +452,7 @@ func (s *Symbol) Directives() []string {
 }
 
 // IsReferenceOf reports whether s's own declaration mentions obj.
-// Scoped to sourceNode, so a reference from one member of a grouped
+// Scoped to specOrDecl, so a reference from one member of a grouped
 // const/var block is not attributed to members declared in sibling
 // specs. Names sharing a single spec ("var a, b = 1, f()") share that
 // node, and so report alike. Nothing narrower exists to scope to when
@@ -462,7 +462,7 @@ func (s *Symbol) IsReferenceOf(obj types.Object) bool {
 		return false
 	}
 	found := false
-	ast.Inspect(s.sourceNode(), func(n ast.Node) bool {
+	ast.Inspect(s.specOrDecl(), func(n ast.Node) bool {
 		if found {
 			return false
 		}
@@ -492,14 +492,47 @@ func (s *Symbol) TypesObject() types.Object {
 // excluded either way. Never touches go/types, so it's identical for
 // type-checked and adhoc symbols alike.
 func (s *Symbol) Signature() string {
-	node := s.sourceNode()
+	node := s.specOrDecl()
 	if node == nil {
 		return ""
 	}
-	start, end := node.Pos(), node.End()
-	if fn, ok := node.(*ast.FuncDecl); ok && fn.Body != nil {
-		end = fn.Body.Lbrace
+	// A func's own declaration carries its keyword; a spec's belongs to
+	// the GenDecl above it.
+	keyword := ""
+	if d, ok := s.Decl.(*ast.GenDecl); ok {
+		keyword = d.Tok.String() + " "
 	}
+	start, end := node.Pos(), node.End()
+	switch n := node.(type) {
+	case *ast.FuncDecl:
+		if n.Body != nil {
+			end = n.Body.Lbrace
+		}
+	case *ast.TypeSpec:
+		switch t := n.Type.(type) {
+		case *ast.StructType:
+			end = t.Fields.Opening
+		case *ast.InterfaceType:
+			end = t.Methods.Opening
+		}
+	case *ast.ValueSpec:
+		// One spec can declare several names ("var a, b = 1, 2"), but a
+		// Symbol is one of them, so the spec's own text would name
+		// siblings this target does not address. Rendered from the
+		// symbol's own identifier instead, plus the type the spec
+		// shares.
+		signature := keyword + s.Ident.Name
+		if n.Type != nil {
+			signature += " " + s.sourceBetween(n.Type.Pos(), n.Type.End())
+		}
+		return signature
+	}
+	return keyword + s.sourceBetween(start, end)
+}
+
+// sourceBetween returns FileSource between start and end, trimmed of
+// trailing whitespace, or "" when the range falls outside it.
+func (s *Symbol) sourceBetween(start, end token.Pos) string {
 	startOff, endOff := s.FileSet.Position(start).Offset, s.FileSet.Position(end).Offset
 	if startOff < 0 || endOff > len(s.FileSource) || startOff > endOff {
 		return ""
@@ -510,25 +543,27 @@ func (s *Symbol) Signature() string {
 // Source returns s's complete text as written, doc comment and body
 // included — the opposite of Signature, which strips both.
 func (s *Symbol) Source() string {
-	node := s.sourceNode()
+	node := s.specOrDecl()
 	if node == nil {
 		return ""
 	}
 	start, end := node.Pos(), node.End()
+	// An ungrouped declaration owns its keyword, which sits on the
+	// GenDecl rather than the spec. Without this the keyword appears
+	// only when a doc comment happens to precede it.
+	if gd, ok := s.Decl.(*ast.GenDecl); ok && !gd.Lparen.IsValid() {
+		start = gd.Pos()
+	}
 	if s.doc != nil {
 		start = s.doc.Pos()
 	}
-	startOff, endOff := s.FileSet.Position(start).Offset, s.FileSet.Position(end).Offset
-	if startOff < 0 || endOff > len(s.FileSource) || startOff > endOff {
-		return ""
-	}
-	return strings.TrimRight(string(s.FileSource[startOff:endOff]), " \t\n")
+	return s.sourceBetween(start, end)
 }
 
-// sourceNode returns the narrowest node Symbol occupies: its spec when
+// specOrDecl returns the narrowest node Symbol occupies: its spec when
 // it has one, its whole declaration otherwise. Spec is nil only for a
 // FuncDecl, which owns its declaration outright.
-func (s *Symbol) sourceNode() ast.Node {
+func (s *Symbol) specOrDecl() ast.Node {
 	if s.Spec != nil {
 		return s.Spec
 	}

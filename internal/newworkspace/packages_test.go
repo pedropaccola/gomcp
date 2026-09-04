@@ -285,10 +285,12 @@ func TestSymbolSignature(t *testing.T) {
 	if err != nil {
 		t.Fatal("A not found")
 	}
-	if want := "A = 1"; a.Signature() != want {
+	if want := "const A"; a.Signature() != want {
 		t.Errorf("A.Signature() = %q, want %q", a.Signature(), want)
 	}
 
+	// One spec, two symbols: each renders only the name its own target
+	// addresses, never its sibling's.
 	varA, err := file.SymbolAt("", "a")
 	if err != nil {
 		t.Fatal("a not found")
@@ -297,8 +299,26 @@ func TestSymbolSignature(t *testing.T) {
 	if err != nil {
 		t.Fatal("b not found")
 	}
-	if want := "a, b = 1, 2"; varA.Signature() != want || varB.Signature() != want {
-		t.Errorf("a/b.Signature() = %q / %q, want both %q", varA.Signature(), varB.Signature(), want)
+	if varA.Signature() != "var a" || varB.Signature() != "var b" {
+		t.Errorf("a/b.Signature() = %q / %q, want \"var a\" / \"var b\"", varA.Signature(), varB.Signature())
+	}
+
+	// A composite type is truncated at its body, the way a func is
+	// truncated at its own.
+	typ, err := file.SymbolAt("", "T")
+	if err != nil {
+		t.Fatal("T not found")
+	}
+	if want := "type T struct"; typ.Signature() != want {
+		t.Errorf("T.Signature() = %q, want %q", typ.Signature(), want)
+	}
+
+	kind, err := file.SymbolAt("", "Kind")
+	if err != nil {
+		t.Fatal("Kind not found")
+	}
+	if want := "type Kind int"; kind.Signature() != want {
+		t.Errorf("Kind.Signature() = %q, want %q", kind.Signature(), want)
 	}
 }
 
@@ -327,6 +347,17 @@ func TestSymbolSource(t *testing.T) {
 	}
 	if want := "B = 2"; b.Source() != want {
 		t.Errorf("B.Source() = %q, want %q (no own doc, none inherited)", b.Source(), want)
+	}
+
+	// An ungrouped declaration carries its keyword whether or not a doc
+	// comment precedes it; a grouped member above does not, since the
+	// keyword belongs to the block rather than to the member.
+	typ, err := file.SymbolAt("", "T")
+	if err != nil {
+		t.Fatal("T not found")
+	}
+	if want := "type T struct{}"; typ.Source() != want {
+		t.Errorf("T.Source() = %q, want %q", typ.Source(), want)
 	}
 }
 
