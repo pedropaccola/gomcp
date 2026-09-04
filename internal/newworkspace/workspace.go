@@ -48,7 +48,7 @@ func (w *Workspace) ResolveModules() []newmodel.PackageEntryShort {
 	defer w.mu.RUnlock()
 
 	seen := make(map[string]bool)
-	var entries []newmodel.PackageEntryShort
+	entries := []newmodel.PackageEntryShort{}
 	for _, pkg := range w.internalPkgs {
 		mp := pkg.ModulePath()
 		if mp == "" || seen[mp] {
@@ -256,7 +256,7 @@ func (w *Workspace) FindImplementors(target string) (string, []newmodel.SymbolEn
 		ifaceObj = named.Obj()
 	}
 
-	var entries []newmodel.SymbolEntryShort
+	entries := []newmodel.SymbolEntryShort{}
 	for _, pkg := range w.internalPkgs {
 		for _, s := range pkg.AllSymbols() {
 			if s.Kind != KindType || s.Target == sym.Target {
@@ -319,7 +319,9 @@ func (w *Workspace) FindMethods(target string) (string, []newmodel.SymbolEntrySh
 	}
 	namedType, ok := types.Unalias(obj.Type()).(*types.Named)
 	if !ok {
-		return "", nil, nil // no defined type behind the target: nothing can declare a method on it
+		// No defined type behind the target, so nothing can declare a
+		// method on it. An answer, not a failure.
+		return "", []newmodel.SymbolEntryShort{}, nil
 	}
 	// Checked on the underlying type. "type MyReader io.Reader" is an interface that reads as
 	// a bare identifier.
@@ -335,7 +337,7 @@ func (w *Workspace) FindMethods(target string) (string, []newmodel.SymbolEntrySh
 	}
 
 	pkg := w.internalPkgs[t.ImportPath]
-	var entries []newmodel.SymbolEntryShort
+	entries := []newmodel.SymbolEntryShort{}
 	for _, s := range pkg.AllSymbols() {
 		if s.Kind == KindMethod && declaredMethods[s.TypesObject()] {
 			entries = append(entries, symbolEntryShortFrom(s))
@@ -374,7 +376,7 @@ func (w *Workspace) FindReferences(target string) ([]newmodel.SymbolEntryShort, 
 		return nil, ErrNotTypeChecked
 	}
 
-	var entries []newmodel.SymbolEntryShort
+	entries := []newmodel.SymbolEntryShort{}
 	for _, pkg := range w.internalPkgs {
 		for _, s := range pkg.AllSymbols() {
 			if s.Target == sym.Target {
@@ -404,7 +406,7 @@ func (w *Workspace) FindSymbolsMatching(pattern string) ([]newmodel.SymbolEntryS
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 
-	var entries []newmodel.SymbolEntryShort
+	entries := []newmodel.SymbolEntryShort{}
 	for _, pkg := range w.internalPkgs {
 		for _, sym := range pkg.AllSymbols() {
 			if re.MatchString(sym.Source()) {
@@ -423,7 +425,7 @@ func (w *Workspace) Diagnostics() []newmodel.DiagnosticEntry {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 
-	var entries []newmodel.DiagnosticEntry
+	entries := []newmodel.DiagnosticEntry{}
 	for _, pkg := range w.internalPkgs {
 		for _, diag := range pkg.AllDiagnostics() {
 			entries = append(entries, newmodel.DiagnosticEntry{

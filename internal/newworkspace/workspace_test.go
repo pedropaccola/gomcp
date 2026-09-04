@@ -2,6 +2,7 @@ package newworkspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -904,4 +905,52 @@ func TestWorkspaceDiagnostics(t *testing.T) {
 			t.Error("two calls disagree")
 		}
 	})
+}
+
+// TestEmptyResultsSerializeAsArrays pins that every workspace result
+// crossing to the wire is an empty array, never null.
+func TestEmptyResultsSerializeAsArrays(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module niltest\n\ngo 1.23\n")
+	if err := os.MkdirAll(filepath.Join(dir, "p"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "p", "p.go"), "package p\n\ntype T struct{}\n\ntype Iface interface{ M() }\n")
+
+	w := NewWorkspace(dir)
+	if err := w.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+
+	check := func(name string, v any) {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if string(b) == "null" {
+			t.Errorf("%s marshalled as null, want []", name)
+		}
+	}
+
+	noMatch, _ := w.FindSymbolsMatching("zzzNoSuchThing")
+	check("FindSymbolsMatching", noMatch)
+	noRefs, err := w.FindReferences("niltest/p/p.go:T")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("FindReferences", noRefs)
+	_, noMethods, err := w.FindMethods("niltest/p/p.go:T")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("FindMethods", noMethods)
+	_, noImpls, err := w.FindImplementors("niltest/p/p.go:Iface")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("FindImplementors", noImpls)
+	check("Diagnostics", w.Diagnostics())
+	check("ResolveModules", w.ResolveModules())
+	check("ResolveFiles", w.ResolveFiles(context.Background(), nil))
 }
