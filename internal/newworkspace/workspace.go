@@ -34,12 +34,35 @@ type Workspace struct {
 	externalPkgs map[string]*ExternalPackage
 }
 
-// Bootstrap performs the workspace's initial install, loading every
-// internal package under rootDir.
-func (w *Workspace) Bootstrap(ctx context.Context) error {
+// Rebuild loads every internal package under rootDir and installs it
+// wholesale, discarding every unflushed edit and pending deletion, and
+// reports the targets it discarded. An empty workspace has nothing to
+// discard.
+// The fresh state is built before anything is replaced, so a failed load
+// leaves the current workspace untouched.
+func (w *Workspace) Rebuild(ctx context.Context) ([]string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.InstallInternal(ctx, "./...")
+
+	// Captured before the swap, which replaces the overlay holding them.
+	marked := w.vfs.MarkedTargets()
+
+	fresh := NewWorkspace(w.rootDir)
+	if err := fresh.InstallInternal(ctx, "./..."); err != nil {
+		return nil, err
+	}
+
+	w.fset = fresh.fset
+	w.vfs = fresh.vfs
+	w.depGraph = fresh.depGraph
+	w.internalPkgs = fresh.internalPkgs
+	w.externalPkgs = fresh.externalPkgs
+
+	discarded := make([]string, 0, len(marked))
+	for _, target := range marked {
+		discarded = append(discarded, target.RenderFile())
+	}
+	return discarded, nil
 }
 
 // ResolveModules resolves every distinct module path among internalPkgs.

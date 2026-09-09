@@ -128,6 +128,15 @@ type DiagnosticsWorkspaceOutput struct {
 	Diagnostics []newmodel.DiagnosticEntry `json:"diagnostics"`
 }
 
+// DiskReloadInput takes no target: it rebuilds the whole workspace.
+type DiskReloadInput struct{}
+
+// DiskReloadOutput is every target whose in-memory state was discarded:
+// unflushed edits and pending deletions, never untouched files.
+type DiskReloadOutput struct {
+	Discarded []string `json:"discarded"`
+}
+
 func ListModules(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListModulesInput, ListModulesOutput] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, _ ListModulesInput) (*mcp.CallToolResult, ListModulesOutput, error) {
 		out := workspace.ResolveModules()
@@ -295,5 +304,16 @@ func DiagnosticsWorkspace(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[
 			return cmp.Compare(a.Message, b.Message)
 		})
 		return nil, DiagnosticsWorkspaceOutput{Diagnostics: out}, nil
+	}
+}
+
+func DiskReload(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[DiskReloadInput, DiskReloadOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, _ DiskReloadInput) (*mcp.CallToolResult, DiskReloadOutput, error) {
+		out, err := workspace.Rebuild(ctx)
+		if err != nil {
+			return nil, DiskReloadOutput{}, err
+		}
+		slices.Sort(out)
+		return nil, DiskReloadOutput{Discarded: out}, nil
 	}
 }

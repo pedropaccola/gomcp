@@ -98,7 +98,7 @@ func main() {
 			&mcp.ServerOptions{
 				Instructions: Instructions,
 				InitializedHandler: func(ctx context.Context, _ *mcp.InitializedRequest) {
-					if err := workspace.Bootstrap(ctx); err != nil {
+					if _, err := workspace.Rebuild(ctx); err != nil {
 						log.Fatalf("[Fatal] Failed to bootstrap: %v", err)
 					}
 				},

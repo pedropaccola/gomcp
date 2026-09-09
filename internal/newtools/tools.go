@@ -78,16 +78,31 @@ func Register(server *mcp.Server, workspace *newworkspace.Workspace) {
 		Annotations: reads("Diagnostics Workspace"),
 		Description: "Report every problem currently recorded across the workspace in full. Each is reported at the narrowest target it can be attributed to: the symbol whose declaration contains it, its file, or its package for problems carrying no position. " + noDepNote,
 	}, DiagnosticsWorkspace(workspace))
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "disk_reload",
+		Annotations: mutates("Disk Reload", true),
+		Description: "Rebuild the workspace from disk. Every unflushed edit and pending deletion is discarded and their targets are reported back (call disk_flush first to keep them). " + noDepNote,
+	}, DiskReload(workspace))
 }
 
-// reads annotates a read-only tool: the workspace is a closed world, and
-// reading it never modifies it.
+// reads annotates a read-only tool.
 func reads(title string) *mcp.ToolAnnotations {
 	return &mcp.ToolAnnotations{
 		Title:           title,
 		ReadOnlyHint:    true,
 		IdempotentHint:  true,
 		DestructiveHint: new(false),
+		OpenWorldHint:   new(false),
+	}
+}
+
+// mutates annotates a tool that changes workspace or disk state.
+func mutates(title string, destructive bool) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{
+		Title:           title,
+		IdempotentHint:  true,
+		DestructiveHint: new(destructive),
 		OpenWorldHint:   new(false),
 	}
 }

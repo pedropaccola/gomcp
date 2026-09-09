@@ -348,6 +348,7 @@ func (f *File) Doc() string {
 	return f.Syntax.Ast.Doc.Text()
 }
 
+func (f *File) Source() []byte      { return f.Syntax.Source }
 func (f *File) IsGenerated() bool   { return f.Syntax.isGenerated() }
 func (f *File) IsTypeChecked() bool { return f.Syntax.TypesInfo != nil }
 

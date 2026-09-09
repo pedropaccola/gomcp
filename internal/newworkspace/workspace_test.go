@@ -223,12 +223,12 @@ func TestBelongsToLoadedModule(t *testing.T) {
 	}
 }
 
-// TestWorkspaceBootstrapAndLazyExternalLoad exercises the real loader,
-// unlike this file's other tests: Bootstrap installs a real temp
-// module, then resolving "fmt" (never installed and unrelated to any
-// loaded module) must fall through to a genuine lazy external load via
+// TestWorkspaceRebuildAndLazyExternalLoad exercises the real loader,
+// unlike this file's other tests: Rebuild installs a real temp module,
+// then resolving "fmt" (never installed and unrelated to any loaded
+// module) must fall through to a genuine lazy external load via
 // installMissingExternals — resolvePackage itself never loads.
-func TestWorkspaceBootstrapAndLazyExternalLoad(t *testing.T) {
+func TestWorkspaceRebuildAndLazyExternalLoad(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	pkgDir := filepath.Join(dir, "pkg")
@@ -239,11 +239,11 @@ func TestWorkspaceBootstrapAndLazyExternalLoad(t *testing.T) {
 	writeFile(t, filepath.Join(pkgDir, "pkg.go"), "package pkg\n\nfunc Hello() string { return \"hi\" }\n")
 
 	w := NewWorkspace(dir)
-	if err := w.Bootstrap(ctx); err != nil {
-		t.Fatalf("Bootstrap: %v", err)
+	if _, err := w.Rebuild(ctx); err != nil {
+		t.Fatalf("Rebuild: %v", err)
 	}
 	if _, ok := w.internalPkgs["bootstraptest/pkg"]; !ok {
-		t.Fatalf("Bootstrap did not install bootstraptest/pkg")
+		t.Fatalf("Rebuild did not install bootstraptest/pkg")
 	}
 
 	t.Run("lazily loads an unseen dependency", func(t *testing.T) {
@@ -395,8 +395,8 @@ func TestFindReferences(t *testing.T) {
 		"package consumer\n\nimport \"reftest/core\"\n\nfunc CrossPkgUser() int { return core.Target() }\n")
 
 	w := NewWorkspace(dir)
-	if err := w.Bootstrap(context.Background()); err != nil {
-		t.Fatalf("Bootstrap: %v", err)
+	if _, err := w.Rebuild(context.Background()); err != nil {
+		t.Fatalf("Rebuild: %v", err)
 	}
 
 	t.Run("finds references across files and packages", func(t *testing.T) {
@@ -504,8 +504,8 @@ func TestFindMethods(t *testing.T) {
 			"func (b *Base) AdhocMethod() {}\n")
 
 	w := NewWorkspace(dir)
-	if err := w.Bootstrap(context.Background()); err != nil {
-		t.Fatalf("Bootstrap: %v", err)
+	if _, err := w.Rebuild(context.Background()); err != nil {
+		t.Fatalf("Rebuild: %v", err)
 	}
 
 	const baseTarget = "methtest/core/core.go:Base"
@@ -684,8 +684,8 @@ func TestFindImplementors(t *testing.T) {
 			"func (a AdhocReader) Read() int { return 4 }\n")
 
 	w := NewWorkspace(dir)
-	if err := w.Bootstrap(context.Background()); err != nil {
-		t.Fatalf("Bootstrap: %v", err)
+	if _, err := w.Rebuild(context.Background()); err != nil {
+		t.Fatalf("Rebuild: %v", err)
 	}
 
 	const readerTarget = "impltest/p/p.go:Reader"
@@ -812,8 +812,8 @@ func TestWorkspaceDiagnostics(t *testing.T) {
 		"//go:build ignore\n\npackage clean\n\nfunc Broken( {}\n")
 
 	w := NewWorkspace(dir)
-	if err := w.Bootstrap(context.Background()); err != nil {
-		t.Fatalf("Bootstrap: %v", err)
+	if _, err := w.Rebuild(context.Background()); err != nil {
+		t.Fatalf("Rebuild: %v", err)
 	}
 
 	got := w.Diagnostics()
@@ -918,8 +918,8 @@ func TestEmptyResultsSerializeAsArrays(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "p", "p.go"), "package p\n\ntype T struct{}\n\ntype Iface interface{ M() }\n")
 
 	w := NewWorkspace(dir)
-	if err := w.Bootstrap(context.Background()); err != nil {
-		t.Fatalf("Bootstrap: %v", err)
+	if _, err := w.Rebuild(context.Background()); err != nil {
+		t.Fatalf("Rebuild: %v", err)
 	}
 
 	check := func(name string, v any) {
@@ -953,4 +953,142 @@ func TestEmptyResultsSerializeAsArrays(t *testing.T) {
 	check("Diagnostics", w.Diagnostics())
 	check("ResolveModules", w.ResolveModules())
 	check("ResolveFiles", w.ResolveFiles(context.Background(), nil))
+}
+
+// TestWorkspaceRebuild exercises the real loader: rebuilding is defined
+// by what go/packages reports on a second pass, which a hand-built
+// fixture cannot stand in for.
+func TestWorkspaceRebuild(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"keep", "gone"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module rebuildtest\n\ngo 1.23\n")
+	keepPath := filepath.Join(dir, "keep", "keep.go")
+	writeFile(t, keepPath, "package keep\n\nfunc Keep() string { return \"disk\" }\n")
+	writeFile(t, filepath.Join(dir, "gone", "gone.go"), "package gone\n\nfunc Gone() {}\n")
+
+	w := NewWorkspace(dir)
+	discarded, err := w.Rebuild(context.Background())
+	if err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	if len(discarded) != 0 {
+		t.Errorf("initial Rebuild discarded %v, want nothing", discarded)
+	}
+
+	t.Run("discards an unflushed edit and restores the on-disk text", func(t *testing.T) {
+		file, err := w.internalPkgs["rebuildtest/keep"].FileAt("keep.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Syntax.Source = []byte("package keep\n\nfunc Keep() string { return \"edited\" }\n")
+		w.vfs.MarkDirty(keepPath, file.Target)
+
+		discarded, err := w.Rebuild(context.Background())
+		if err != nil {
+			t.Fatalf("Rebuild: %v", err)
+		}
+		if !slices.Contains(discarded, "rebuildtest/keep/keep.go") {
+			t.Errorf("discarded = %v, want it to name keep.go", discarded)
+		}
+		sym, err := w.resolveSymbol(Target{ImportPath: "rebuildtest/keep", FileName: "keep.go", SymbolName: "Keep"}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(sym.Source(), "edited") {
+			t.Errorf("Keep still carries the discarded edit: %q", sym.Source())
+		}
+	})
+
+	t.Run("reports both a dirty and a tombstoned target", func(t *testing.T) {
+		keep, err := w.internalPkgs["rebuildtest/keep"].FileAt("keep.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gone, err := w.internalPkgs["rebuildtest/gone"].FileAt("gone.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.vfs.MarkDirty(keep.Syntax.AbsPath, keep.Target)
+		w.vfs.DeleteFile(gone.Syntax.AbsPath, gone.Target)
+
+		discarded, err := w.Rebuild(context.Background())
+		if err != nil {
+			t.Fatalf("Rebuild: %v", err)
+		}
+		slices.Sort(discarded)
+		want := []string{"rebuildtest/gone/gone.go", "rebuildtest/keep/keep.go"}
+		if !slices.Equal(discarded, want) {
+			t.Errorf("discarded = %v, want %v", discarded, want)
+		}
+	})
+
+	t.Run("drops a package deleted from disk and picks up one added", func(t *testing.T) {
+		if err := os.RemoveAll(filepath.Join(dir, "gone")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "fresh"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, "fresh", "fresh.go"), "package fresh\n\nfunc Fresh() {}\n")
+
+		if _, err := w.Rebuild(context.Background()); err != nil {
+			t.Fatalf("Rebuild: %v", err)
+		}
+		if _, ok := w.internalPkgs["rebuildtest/gone"]; ok {
+			t.Error("rebuildtest/gone survived its removal from disk")
+		}
+		if _, ok := w.internalPkgs["rebuildtest/fresh"]; !ok {
+			t.Error("rebuildtest/fresh was not picked up")
+		}
+	})
+
+	t.Run("clears the dependency cache", func(t *testing.T) {
+		if got := w.ResolvePackages(context.Background(), []string{"fmt"}); len(got) != 1 || got[0].Error != "" {
+			t.Fatalf("ResolvePackages(fmt) = %+v", got)
+		}
+		if _, ok := w.externalPkgs["fmt"]; !ok {
+			t.Fatal("fmt was not cached")
+		}
+		if _, err := w.Rebuild(context.Background()); err != nil {
+			t.Fatalf("Rebuild: %v", err)
+		}
+		if _, ok := w.externalPkgs["fmt"]; ok {
+			t.Error("externalPkgs survived a rebuild, want cleared")
+		}
+	})
+}
+
+// TestWorkspaceRebuildLeavesStateOnError pins that a failed load never
+// costs the caller the workspace it already had.
+func TestWorkspaceRebuildLeavesStateOnError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module errtest\n\ngo 1.23\n")
+	writeFile(t, filepath.Join(dir, "pkg", "pkg.go"), "package pkg\n\nfunc Fine() {}\n")
+
+	w := NewWorkspace(dir)
+	if _, err := w.Rebuild(context.Background()); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	before := w.internalPkgs
+	beforeFset := w.fset
+
+	// A cancelled context fails the load at the driver level.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := w.Rebuild(ctx); err == nil {
+		t.Fatal("Rebuild with a cancelled context succeeded, want an error")
+	}
+	if len(w.internalPkgs) != len(before) || w.fset != beforeFset {
+		t.Error("a failed Rebuild replaced workspace state")
+	}
+	if _, ok := w.internalPkgs["errtest/pkg"]; !ok {
+		t.Error("errtest/pkg lost after a failed Rebuild")
+	}
 }
