@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -157,5 +158,21 @@ func TestAWrongOutputFailsBeforeTheRuns(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "stdin")); err == nil {
 		t.Error("a headless run started")
+	}
+}
+
+func TestAStoppedPassKeepsTheOlderReport(t *testing.T) {
+	output := filepath.Join(stubClaude(t, "{}", 0), "report.md")
+	if err := os.WriteFile(output, []byte("older report"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if err := run(ctx, output, true); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+	if got, err := os.ReadFile(output); err != nil || string(got) != "older report" {
+		t.Errorf("the report is %q, %v, want the older report", got, err)
 	}
 }

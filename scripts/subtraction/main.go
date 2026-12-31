@@ -81,6 +81,7 @@ func main() {
 
 // run starts one headless run for each run group, all at the same time, and
 // writes the report to output. A failed run is in the report and in the error.
+// A stopped pass keeps the text that output has.
 func run(ctx context.Context, output string, allAreas bool) error {
 	root, err := devkit.Root()
 	if err != nil {
@@ -98,8 +99,13 @@ func run(ctx context.Context, output string, allAreas bool) error {
 	if err != nil {
 		return err
 	}
-	// The runs cost money, so a wrong output must fail before them.
-	if err := os.WriteFile(output, nil, 0o644); err != nil {
+	// The runs cost money, so a wrong output must fail before them. The open
+	// does not empty the file, because it can have an older report.
+	file, err := os.OpenFile(output, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
 		return err
 	}
 	names := slices.Sorted(maps.Keys(groups))
