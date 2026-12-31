@@ -12,11 +12,6 @@ type PackageEntryShort struct {
 	TargetEntry
 }
 
-type PackageEntry struct {
-	PackageEntryShort
-	Error string `json:"error,omitzero"`
-}
-
 type FileEntryShort struct {
 	TargetEntry
 	FileAccess  string `json:"file_access,omitzero"`

@@ -14,49 +14,15 @@ import (
 	"github.com/pedropaccola/gomcp/internal/newmodel"
 )
 
-func TestWorkspaceResolvePackage(t *testing.T) {
-	ctx := context.Background()
+func TestWorkspaceResolvePackages(t *testing.T) {
 	w := NewWorkspace("/root")
 	w.internalPkgs["internal/foo"] = &InternalPackage{ImportPath: "internal/foo", DirPath: "/root/internal/foo", Loaded: &LoadedPackages{Prod: &PackageVariant{}}}
 	w.externalPkgs["fmt"] = &ExternalPackage{ImportPath: "fmt"}
 
-	t.Run("enumerate all, internal only", func(t *testing.T) {
-		got := w.ResolvePackages(ctx, nil)
-		if len(got) != 1 {
-			t.Fatalf("ResolvePackages(nil) = %d entries, want 1", len(got))
-		}
-		if got[0].Target != "internal/foo" || got[0].Error != "" {
-			t.Errorf("ResolvePackages(nil)[0] = %+v", got[0])
-		}
-	})
-
-	t.Run("explicit valid targets", func(t *testing.T) {
-		got := w.ResolvePackages(ctx, []string{"internal/foo", "fmt"})
-		byTarget := make(map[string]newmodel.PackageEntry, len(got))
-		for _, e := range got {
-			byTarget[e.Target] = e
-		}
-		if e := byTarget["internal/foo"]; e.Error != "" {
-			t.Errorf("internal/foo: %+v", e)
-		}
-		if e := byTarget["fmt"]; e.Error != "" {
-			t.Errorf("fmt: %+v", e)
-		}
-	})
-
-	t.Run("unresolvable target", func(t *testing.T) {
-		got := w.ResolvePackages(ctx, []string{"internal/missing"})
-		if len(got) != 1 || got[0].Error == "" {
-			t.Errorf("ResolvePackages(missing) = %+v, want an error entry", got)
-		}
-	})
-
-	t.Run("malformed target", func(t *testing.T) {
-		got := w.ResolvePackages(ctx, []string{""})
-		if len(got) != 1 || got[0].Error == "" {
-			t.Errorf("ResolvePackages(empty) = %+v, want an error entry", got)
-		}
-	})
+	got := w.ResolvePackages()
+	if len(got) != 1 || got[0].Target != "internal/foo" {
+		t.Errorf("ResolvePackages() = %+v, want only internal/foo", got)
+	}
 }
 
 func TestWorkspaceResolveFile(t *testing.T) {
@@ -247,9 +213,9 @@ func TestWorkspaceRebuildAndLazyExternalLoad(t *testing.T) {
 	}
 
 	t.Run("lazily loads an unseen dependency", func(t *testing.T) {
-		got := w.ResolvePackages(ctx, []string{"fmt"})
-		if len(got) != 1 || got[0].Error != "" {
-			t.Fatalf("ResolvePackages(fmt) = %+v, want one error-free entry", got)
+		got := w.ResolveFiles(ctx, []string{"fmt"})
+		if len(got) == 0 || got[0].Error != "" {
+			t.Fatalf("ResolveFiles(fmt) = %+v, want the files of fmt", got)
 		}
 		if _, ok := w.externalPkgs["fmt"]; !ok {
 			t.Error("fmt was not cached into externalPkgs after lazy load")
@@ -262,9 +228,9 @@ func TestWorkspaceRebuildAndLazyExternalLoad(t *testing.T) {
 		// own filter this would install an empty ExternalPackage and then
 		// resolve against it successfully, forever.
 		const bogus = "example.com/definitely/not/real"
-		got := w.ResolvePackages(ctx, []string{bogus})
+		got := w.ResolveFiles(ctx, []string{bogus})
 		if len(got) != 1 || got[0].Error == "" {
-			t.Fatalf("ResolvePackages(%s) = %+v, want an error entry", bogus, got)
+			t.Fatalf("ResolveFiles(%s) = %+v, want an error entry", bogus, got)
 		}
 		if _, ok := w.externalPkgs[bogus]; ok {
 			t.Errorf("%s was installed into externalPkgs, want skipped", bogus)
@@ -952,6 +918,7 @@ func TestEmptyResultsSerializeAsArrays(t *testing.T) {
 	check("FindImplementors", noImpls)
 	check("Diagnostics", w.Diagnostics())
 	check("ResolveModules", w.ResolveModules())
+	check("ResolvePackages", NewWorkspace(dir).ResolvePackages())
 	check("ResolveFiles", w.ResolveFiles(context.Background(), nil))
 }
 
@@ -1047,8 +1014,8 @@ func TestWorkspaceRebuild(t *testing.T) {
 	})
 
 	t.Run("clears the dependency cache", func(t *testing.T) {
-		if got := w.ResolvePackages(context.Background(), []string{"fmt"}); len(got) != 1 || got[0].Error != "" {
-			t.Fatalf("ResolvePackages(fmt) = %+v", got)
+		if got := w.ResolveFiles(context.Background(), []string{"fmt"}); len(got) == 0 || got[0].Error != "" {
+			t.Fatalf("ResolveFiles(fmt) = %+v", got)
 		}
 		if _, ok := w.externalPkgs["fmt"]; !ok {
 			t.Fatal("fmt was not cached")

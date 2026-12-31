@@ -149,11 +149,7 @@ func ListModules(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListModul
 
 func ListPackages(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListPackagesInput, ListPackagesOutput] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, _ ListPackagesInput) (*mcp.CallToolResult, ListPackagesOutput, error) {
-		var out []newmodel.PackageEntryShort
-		pkgs := workspace.ResolvePackages(ctx, []string{})
-		for _, pkg := range pkgs {
-			out = append(out, pkg.PackageEntryShort)
-		}
+		out := workspace.ResolvePackages()
 		slices.SortFunc(out, func(a, b newmodel.PackageEntryShort) int {
 			return cmp.Compare(a.Target, b.Target)
 		})

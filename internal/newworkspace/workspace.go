@@ -83,47 +83,16 @@ func (w *Workspace) ResolveModules() []newmodel.PackageEntryShort {
 	return entries
 }
 
-// ResolvePackages resolves a slice of targets into Package. It is the only
-// resolver that, if no targets were passed, resolves all workspace's internal
-// packages.
-func (w *Workspace) ResolvePackages(ctx context.Context, targets []string) []newmodel.PackageEntry {
-	if len(targets) == 0 { // Resolve all internal pkgs
-		w.mu.RLock()
-		defer w.mu.RUnlock()
-
-		pkgEntries := make([]newmodel.PackageEntry, 0, len(w.internalPkgs))
-		for _, pkg := range w.internalPkgs {
-			pkgEntries = append(pkgEntries, newmodel.PackageEntry{
-				Target: pkg.Target().RenderPackage(),
-			})
-		}
-		return pkgEntries
-	}
-
-	validTargets, invalidTargets := ParseTargets(targets)
-	w.installMissingExternals(ctx, validTargets)
-
+// ResolvePackages returns each internal package of the workspace.
+func (w *Workspace) ResolvePackages() []newmodel.PackageEntryShort {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 
-	pkgEntries := make([]newmodel.PackageEntry, 0, len(validTargets)+len(invalidTargets))
-	for target, err := range invalidTargets {
-		pkgEntries = append(pkgEntries, newmodel.PackageEntry{
-			Target: target,
-			Error:  err.Error(),
-		})
+	entries := make([]newmodel.PackageEntryShort, 0, len(w.internalPkgs))
+	for _, pkg := range w.internalPkgs {
+		entries = append(entries, newmodel.PackageEntryShort{Target: pkg.Target().RenderPackage()})
 	}
-	for _, target := range validTargets {
-		pkgEntry := newmodel.PackageEntry{
-			Target: target.RenderPackage(),
-		}
-		_, err := w.resolvePackage(target, true)
-		if err != nil {
-			pkgEntry.Error = err.Error()
-		}
-		pkgEntries = append(pkgEntries, pkgEntry)
-	}
-	return pkgEntries
+	return entries
 }
 
 // ResolveFiles resolves targets into FileEntry, expanding a
