@@ -52,7 +52,7 @@ give it after "In code:".
 | size group | A part of the repository whose lines have a limit. In code: `devkit.Groups`. | - |
 | size test | The fitness test that fails when a size group or an injected text grew past its limit. In code: `size_test.go`. | - |
 | pass scope | The files that a subtraction pass reads: the files of each growth past a limit, else the two largest injected texts. In code: `devkit.PassScope`. | - |
-| area | One part of the tree that one run of a repository-wide pass reads. In code: `areas`. | - |
+| area | One part of v2 that one run of a pass on all areas reads. A new v2 package goes into an area. In code: `areas`. | - |
 | run group | The size group, the injected text or the area that one headless run reads. In code: `runGroups`. | group (alone) |
 | candidate | One change that a run of the subtraction pass proposes. | - |
 | subject home | The packages that alone do one concern, for example `internal/loader` for the package loads. In code: `subjects` in `subjects_test.go`. | owner |

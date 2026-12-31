@@ -99,7 +99,7 @@ func TestTheReferenceHasTheSectionsOfARun(t *testing.T) {
 	}
 }
 
-func TestEachPackageOfTheServerIsInOneArea(t *testing.T) {
+func TestTheAreasAreTheFilesOfV2(t *testing.T) {
 	root, err := devkit.Root()
 	if err != nil {
 		t.Fatal(err)
@@ -114,16 +114,20 @@ func TestEachPackageOfTheServerIsInOneArea(t *testing.T) {
 			count[path]++
 		}
 	}
-	for _, name := range []string{"code", "tests", "dev", "docs"} {
+	for _, name := range []string{"code", "tests"} {
 		paths, err := devkit.Files(root, devkit.Groups()[name].Pathspecs...)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, path := range paths {
 			if count[path] != 1 {
-				t.Errorf("%s is in %d areas; put it in one area of areas", path, count[path])
+				t.Errorf("%s is in %d areas; put its package in one area of areas", path, count[path])
 			}
+			delete(count, path)
 		}
+	}
+	for path := range count {
+		t.Errorf("%s is in an area, but it is not a Go file of v2; correct areas", path)
 	}
 }
 

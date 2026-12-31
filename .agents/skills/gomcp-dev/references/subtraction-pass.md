@@ -10,7 +10,7 @@ the pass scope (see the glossary), not a diff.
    run group. Build it with `go build -o bin/ ./scripts/subtraction`. Then run
    `bin/subtraction -output <report>` in the background: it can take one hour.
    A stop of `go run` does not stop the claude runs. When the user asks for a
-   repository-wide pass, add `-repository-wide`.
+   pass on all of v2, add `-all-areas`.
 2. Give the candidates of the report to the user, who selects them. If the
    user tells you to select, select each candidate whose test you checked
    in the code. Give each other candidate to a review agent that has no
@@ -45,8 +45,10 @@ the pass scope (see the glossary), not a diff.
    behavior stays. Give its kind: "injected text" for an injected text
    (see "Injected texts first"), else code, test or text.
 
-Do not read or propose the v1 packages, which `Legacy` of
-`scripts/devkit/size.go` lists. The migration deletes them.
+The pass is for v2 only. Do not read the v1 packages, which `Legacy` of
+`scripts/devkit/size.go` lists, and leave them out of each search. A copy of
+a concept in v1 is no candidate: the migration deletes v1. The branch for v1
+in `cmd/gomcp/main.go` is no candidate too.
 
 ## Injected texts first
 

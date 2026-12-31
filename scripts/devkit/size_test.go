@@ -114,6 +114,9 @@ func TestGrowthAndItsPassScope(t *testing.T) {
 	if want := []string{"internal/loader/new.go"}; !slices.Equal(scope["code"], want) {
 		t.Errorf("scope of code: got %v, want %v", scope["code"], want)
 	}
+	if paths, ok := scope["legacy"]; ok {
+		t.Errorf("v1 is in the pass scope: %v", paths)
+	}
 }
 
 func TestPassScopeWithNoGrowthIsTheTwoLargestTexts(t *testing.T) {

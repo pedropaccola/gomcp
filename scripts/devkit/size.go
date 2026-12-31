@@ -167,6 +167,7 @@ func GrowthSince(base, now Sizes) []Growth {
 // PassScope gives the files that a subtraction pass reads for each growth: the
 // files of an injected text, or the files of a size group that changed since
 // base. With no growth, it gives the files of the two largest injected texts.
+// v1 is never in the pass scope.
 func PassScope(root string, base, now Sizes) (map[string][]string, error) {
 	contexts, err := ContextFiles(root)
 	if err != nil {
@@ -174,6 +175,9 @@ func PassScope(root string, base, now Sizes) (map[string][]string, error) {
 	}
 	scope := map[string][]string{}
 	for _, growth := range GrowthSince(base, now) {
+		if growth.Name == "legacy" {
+			continue
+		}
 		if growth.Unit == "characters" {
 			scope[growth.Name] = contexts[growth.Name]
 			continue

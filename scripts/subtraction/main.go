@@ -1,6 +1,6 @@
 // Command subtraction runs the subtraction pass headless, and writes its
 // candidates to one report. It starts one claude run for each run group: the
-// growth past the size limits, or each area with -repository-wide.
+// growth past the size limits, or each area of v2 with -all-areas.
 package main
 
 import (
@@ -34,14 +34,12 @@ const settings = `{"disableAllHooks":true}`
 // schema is the JSON schema of the answer of a headless run.
 const schema = `{"type":"object","additionalProperties":false,"required":["candidates"],"properties":{"candidates":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["file","line","kind","change","removed_lines","test"],"properties":{"file":{"type":"string"},"line":{"type":"integer"},"kind":{"enum":["injected text","code","test","text"]},"change":{"type":"string"},"removed_lines":{"type":"integer"},"test":{"type":"string"}}}}}}`
 
-// areas gives the pathspecs of each area of a repository-wide pass. The v1
-// packages are in no area: the migration deletes them.
+// areas gives the pathspecs of each area of a pass on all areas. Together they
+// hold the code and the tests of v2. v1 is in no area: no pass touches it.
 var areas = map[string][]string{
 	"loader":    {"internal/loader"},
 	"workspace": {"internal/newworkspace"},
 	"tools":     {"internal/newtools", "internal/newmodel", "cmd"},
-	"dev":       {"scripts", "tests", "Makefile"},
-	"texts":     {"AGENTS.md", "README.md", devkit.Skill},
 }
 
 // runSections has the sections of the reference that a headless run gets.
@@ -67,7 +65,7 @@ type outcome struct {
 
 func main() {
 	output := flag.String("output", "", "the file of the report (required)")
-	wide := flag.Bool("repository-wide", false, "read each area of the repository, not only the growth")
+	allAreas := flag.Bool("all-areas", false, "read each area of v2, not only the growth")
 	flag.Parse()
 	if *output == "" || flag.NArg() > 0 {
 		flag.Usage()
@@ -75,7 +73,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *output, *wide); err != nil {
+	if err := run(ctx, *output, *allAreas); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -83,12 +81,12 @@ func main() {
 
 // run starts one headless run for each run group, all at the same time, and
 // writes the report to output. A failed run is in the report and in the error.
-func run(ctx context.Context, output string, wide bool) error {
+func run(ctx context.Context, output string, allAreas bool) error {
 	root, err := devkit.Root()
 	if err != nil {
 		return err
 	}
-	groups, err := runGroups(root, wide)
+	groups, err := runGroups(root, allAreas)
 	if err != nil {
 		return err
 	}
@@ -124,10 +122,10 @@ func run(ctx context.Context, output string, wide bool) error {
 	return errors.Join(failed...)
 }
 
-// runGroups gives the files of each run group: each area with wide, else the
-// pass scope of the sizes.
-func runGroups(root string, wide bool) (map[string][]string, error) {
-	if !wide {
+// runGroups gives the files of each run group: each area with allAreas, else
+// the pass scope of the sizes.
+func runGroups(root string, allAreas bool) (map[string][]string, error) {
+	if !allAreas {
 		base, err := devkit.ReadBaseline(root)
 		if err != nil {
 			return nil, err
