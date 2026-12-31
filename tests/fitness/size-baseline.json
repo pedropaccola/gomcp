@@ -1,0 +1,16 @@
+{
+  "since": "b5ccce8580c15167c3750644f29570057a9d1348",
+  "lines": {
+    "code": 3064,
+    "dev": 1494,
+    "docs": 770,
+    "legacy": 15053,
+    "tests": 2209
+  },
+  "context": {
+    "dev agent": 20022,
+    "review agent": 16160,
+    "server": 12392,
+    "session": 7099
+  }
+}

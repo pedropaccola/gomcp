@@ -26,9 +26,15 @@ vet:
 	go vet ./...
 
 .PHONY: test
-test: vet
+test: vet fitness
 	@echo "Running tests..."
-	go test -v ./...
+	go test -v $$(go list ./... | grep -v /tests/fitness)
+
+# -count=1: the test cache does not see a new file in the tree.
+.PHONY: fitness
+fitness:
+	@echo "Running the fitness tests..."
+	go test -count=1 ./tests/fitness
 
 .PHONY: test-race
 test-race: vet
@@ -43,7 +49,7 @@ test-short: vet
 .PHONY: bench
 bench:
 	@echo "Running benchmarks..."
-	go test -bench . -benchtime 3x ./internal/engine
+	go test -bench . -benchtime 3x ./internal/store
 
 .PHONY: inspect
 inspect: build
