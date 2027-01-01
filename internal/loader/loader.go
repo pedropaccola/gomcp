@@ -30,9 +30,9 @@ type AdhocFolder struct {
 	FilePaths  []string
 }
 
-// Config is the input of Load and LoadExternal. RootDir is the folder
-// where go/packages runs. The load parses into Fset, and Overlay wins
-// over the disk. The loader keeps nothing of it between two calls.
+// Config is the input of Load and LoadExternal. RootDir is the workspace
+// root, and go/packages runs there. The load parses into Fset, and Overlay
+// wins over the disk. The loader keeps nothing of it between two calls.
 type Config struct {
 	Context context.Context
 	RootDir string

@@ -25,7 +25,7 @@ give it after "In code:".
 | Test file | A `_test.go` file with the package clause of the folder's package (`package foo`): `TestGoFiles` in go list. In code: `Test`; `test` starts an unexported name. | in-package test, internal test |
 | XTest file | A `_test.go` file with `package foo_test`: `XTestGoFiles` in go list. The XTest files of a folder make its XTest package. In code: `XTest`; `xTest` starts an unexported name. | external test, `xtest` |
 | `_test.go` file | A Test file or an XTest file. In code: `TestOrXTest`. | test file |
-| adhoc file | A Go file that the loader parses but does not type-check, for example one that a build tag excludes. In code: `AdhocFiles`, `AdhocReason`. | ignored file, orphan |
+| adhoc file | A Go file that the loader parses but does not type-check, for example one that a build tag excludes. In code: `AdhocFolder`, `ParsedAdhoc`. | ignored file, orphan |
 | symbol | One name that a top-level declaration or a method declares. A grouped declaration holds many symbols. "Declaration" is the Go syntax. In code: `Symbol`, `SymbolKind`. | member, decl |
 | diagnostic | A problem of a load, a parse or a type check, at a target. In code: `Diagnostic`, `DiagKind`. | error, issue |
 | entry | One item of the output of a tool. In code: the `Entry` types of `newmodel`. | dto, row |
