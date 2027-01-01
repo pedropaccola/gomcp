@@ -16,7 +16,8 @@ give it after "In code:".
 
 | Word | Meaning | Not |
 | --- | --- | --- |
-| workspace | The Go modules below the workspace root, in memory. In code: `Workspace`. | project, repository, store |
+| workspace | The Go packages below the workspace root, with their modules, in memory. In code: `Workspace`. | project, repository, store |
+| connected module | A module that a load type-checks: the module of the workspace root, or a module below the root that the active go.work file or a local replace directive connects, directly or through other modules. Each other module is readable, with no types. In code: `connectedModules`. | nested module, linked module |
 | target | The text that names a package, a file or a symbol to a tool. Its scope is the narrowest of the three that it names. In code: `Target`, `TargetScope`, `ParseTarget`. | address, path, id |
 | internal package | A package of the workspace: all the Go files of one folder. In code: a `Package` of `internalPkgs`. | local package |
 | external package | A dependency, which the server loads at its first use and never changes. In code: a `Package` of `externalPkgs`, with `IsExternal`. | dependency package |

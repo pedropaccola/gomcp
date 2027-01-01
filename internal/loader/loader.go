@@ -29,9 +29,9 @@ const (
 	DiagType  DiagKind = "type"
 )
 
-// Config is the input of Load and LoadExternal. RootDir is the workspace
-// root, and go/packages runs there. The load parses into Fset, and Overlay
-// wins over the disk. The loader keeps nothing of it between two calls.
+// Config is the input of Load and LoadExternal. RootDir is the absolute path
+// of the workspace root. The load parses into Fset, and Overlay wins over the
+// disk. The loader keeps nothing of it between two calls.
 type Config struct {
 	Context context.Context
 	RootDir string
