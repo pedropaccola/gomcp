@@ -302,12 +302,13 @@ func TestLoadSkipsFileThatItCannotRead(t *testing.T) {
 	}
 }
 
-func TestParseWorkspaceStopsWhenContextIsCancelled(t *testing.T) {
+func TestParseFilesStopsWhenContextIsCancelled(t *testing.T) {
 	root := writeArchive(t, "-- a.go --\npackage a\n")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if files := parseWorkspace(Config{Context: ctx, RootDir: root, Fset: token.NewFileSet()}); len(files) != 0 {
-		t.Errorf("parseWorkspace gives %d files, want none", len(files))
+	cfg := Config{Context: ctx, RootDir: root, Fset: token.NewFileSet()}
+	if files := parseFiles(cfg, []string{filepath.Join(root, "a.go")}); len(files) != 0 {
+		t.Errorf("parseFiles gives %d files, want none", len(files))
 	}
 }
 

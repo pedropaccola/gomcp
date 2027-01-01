@@ -106,37 +106,45 @@ func (pkg *Package) addListErrors(errs []packages.Error) {
 
 // Load reads and parses each Go file of the workspace one time, and
 // type-checks the files that the go command selects for a build or a test.
-// It ignores the files that parseWorkspace skips. The content of cfg.Overlay
+// It ignores the files that findFiles skips. The content of cfg.Overlay
 // wins over the disk. A package that uses cgo has its original files. Load does
 // not fail for a package with errors: its diagnostics have them.
 //
-// Load gives the packages by import path. It leaves out a folder that is in no
-// module. When folders have the same import path, it gives only one of them,
-// and no diagnostic tells this. All the packages share one *types.Package for
-// each import path.
+// The type check includes only the connected modules: the module of
+// cfg.RootDir, and the modules below cfg.RootDir that the active go.work file
+// or a local replace directive connects with it or with each other. Only the
+// files below cfg.RootDir are in the result. When a run of go list fails, the
+// first package by path in its folder has a diagnostic.
+//
+// Load gives the packages by import path, which comes from the go.mod file of
+// their own module. It leaves out a folder that is in no module. When folders
+// have the same import path, it gives only one of them, and no diagnostic tells
+// this. Each importer of a folder gets the same *types.Package.
+//
+// The modules also share one version of each dependency: the highest one of a
+// dependency that they import directly, else the one that the loader reads
+// first. Each module can get a false type error from this.
 func Load(cfg Config) (map[string]*Package, error) {
+	goFiles, moduleDirs := findFiles(cfg)
 	var files map[string]*File
 	var parsing sync.WaitGroup
-	parsing.Go(func() { files = parseWorkspace(cfg) }) // while go list runs
-	listed, err := packages.Load(&packages.Config{
-		// A mode that needs compiled files makes the go command compile the
-		// packages. Without NeedEmbedFiles, go list does not report a
-		// go:embed pattern that matches no file.
-		Mode:    packages.NeedName | packages.NeedFiles | packages.NeedImports | packages.NeedDeps | packages.NeedModule | packages.NeedForTest | packages.NeedEmbedFiles,
-		Context: cfg.Context,
-		Dir:     cfg.RootDir,
-		Tests:   true,
-		Overlay: cfg.Overlay,
-	}, "./...")
+	parsing.Go(func() { files = parseFiles(cfg, goFiles) }) // while go list runs
+	// A mode that needs compiled files makes the go command compile the
+	// packages. Without NeedEmbedFiles, go list does not report a go:embed
+	// pattern that matches no file.
+	const mode = packages.NeedName | packages.NeedFiles | packages.NeedImports | packages.NeedDeps | packages.NeedModule | packages.NeedForTest | packages.NeedEmbedFiles
+	runs, err := listPackages(cfg, mode, moduleDirs)
 	parsing.Wait()
 	if err != nil {
 		return nil, fmt.Errorf("load failed: %w", err)
 	}
-	workspacePkgs, err := checkPackages(cfg, listed, files)
+	workspacePkgs, err := checkPackages(cfg, runs, files)
 	if err != nil {
 		return nil, err
 	}
-	return packagesByImportPath(files, workspacePkgs), nil
+	pkgs := packagesByImportPath(files, workspacePkgs)
+	reportFailedRuns(pkgs, runs)
+	return pkgs, nil
 }
 
 // LoadExternal loads the packages at importPaths as syntax: it makes no
@@ -144,31 +152,86 @@ func Load(cfg Config) (map[string]*Package, error) {
 // without the packages that have no Go files in the build. go/packages only
 // lists the packages. LoadExternal parses their GoFiles itself, so a package
 // that uses cgo has its original files, not the files that cgo makes.
+//
+// LoadExternal looks for the packages in each connected module, and gives the
+// highest version that it finds. An import path can also name a folder of the
+// workspace, when a replace directive gives this path to it.
 func LoadExternal(cfg Config, importPaths ...string) (map[string]*Package, error) {
-	listed, err := packages.Load(&packages.Config{
-		Mode:    packages.NeedName | packages.NeedFiles | packages.NeedModule,
-		Context: cfg.Context,
-		Dir:     cfg.RootDir,
-		Overlay: cfg.Overlay,
-	}, importPaths...)
+	_, moduleDirs := findFiles(cfg)
+	runs, err := listPackages(cfg, packages.NeedName|packages.NeedFiles|packages.NeedModule, moduleDirs, importPaths...)
 	if err != nil {
 		return nil, fmt.Errorf("load failed: %w", err)
 	}
 
-	external := map[string]*Package{}
-	for _, srcPkg := range listed {
-		if len(srcPkg.GoFiles) == 0 {
-			continue // for example, go list gives such a package for a path that it does not find
+	newest := map[string]*packages.Package{}
+	for _, run := range runs {
+		for _, listed := range run.packages {
+			// For example, go list gives a package with no files for a path
+			// that it does not find.
+			if len(listed.GoFiles) == 0 {
+				continue
+			}
+			if known := newest[listed.PkgPath]; known == nil || hasHigherVersion(listed, known) {
+				newest[listed.PkgPath] = listed
+			}
 		}
-		pkg := &Package{ImportPath: srcPkg.PkgPath, ModulePath: modulePathOf(srcPkg), DirPath: srcPkg.Dir, Files: map[string]*File{}}
-		for _, absPath := range srcPkg.GoFiles {
+	}
+	external := map[string]*Package{}
+	for importPath, listed := range newest {
+		pkg := &Package{ImportPath: importPath, ModulePath: modulePathOf(listed), DirPath: listed.Dir, Files: map[string]*File{}}
+		for _, absPath := range listed.GoFiles {
 			if pkg.Files[filepath.Base(absPath)], err = parseFile(cfg, absPath); err != nil {
 				return nil, err
 			}
 		}
-		external[pkg.ImportPath] = pkg
+		external[importPath] = pkg
 	}
 	return external, nil
+}
+
+// findFiles gives the path of each Go file below cfg.RootDir, also of a file
+// that only the overlay has, and each folder that has a go.mod file. It skips
+// the vendor folders, and each file and folder whose name starts with "." or
+// "_".
+func findFiles(cfg Config) (goFiles, moduleDirs []string) {
+	isSkipped := func(name string) bool {
+		return name == "vendor" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")
+	}
+
+	for absPath := range cfg.Overlay {
+		if !strings.HasSuffix(absPath, ".go") || !isAtOrBelow(absPath, cfg.RootDir) {
+			continue
+		}
+		relPath, _ := filepath.Rel(cfg.RootDir, absPath) // isAtOrBelow excludes the error
+		hasSkippedName := slices.ContainsFunc(strings.Split(filepath.ToSlash(relPath), "/"), isSkipped)
+		if !hasSkippedName {
+			goFiles = append(goFiles, absPath)
+		}
+	}
+	// os.DirFS follows a root that is a symbolic link. filepath.WalkDir does not.
+	_ = fs.WalkDir(os.DirFS(cfg.RootDir), ".", func(relPath string, entry fs.DirEntry, err error) error {
+		isRoot := relPath == "."
+		switch {
+		case cfg.Context.Err() != nil:
+			return fs.SkipAll // the load fails
+		case err != nil:
+			return nil // a folder that it cannot read has no files
+		case !isRoot && isSkipped(entry.Name()):
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+		case entry.IsDir():
+		case entry.Name() == "go.mod":
+			moduleDirs = append(moduleDirs, filepath.Join(cfg.RootDir, filepath.Dir(relPath)))
+		case strings.HasSuffix(relPath, ".go"):
+			absPath := filepath.Join(cfg.RootDir, relPath)
+			if _, inOverlay := cfg.Overlay[absPath]; !inOverlay {
+				goFiles = append(goFiles, absPath)
+			}
+		}
+		return nil
+	})
+	return goFiles, moduleDirs
 }
 
 // isAtOrBelow reports whether absPath is dirPath or is below it.
@@ -186,8 +249,9 @@ func modulePathOf(listed *packages.Package) string {
 }
 
 // packagesByImportPath gives one package for each folder of files and of
-// workspacePkgs, by import path. When folders have the same import path, a
-// folder of workspacePkgs wins, then the first folder by path.
+// workspacePkgs, by import path. The keys of workspacePkgs are folders. When
+// folders have the same import path, a folder of workspacePkgs wins, then the
+// first folder by path.
 func packagesByImportPath(files map[string]*File, workspacePkgs map[string]*workspacePackage) map[string]*Package {
 	byImportPath, byFolder := map[string]*Package{}, map[string]*Package{}
 	addPackage := func(importPath, modulePath, dirPath string) {
@@ -199,8 +263,9 @@ func packagesByImportPath(files map[string]*File, workspacePkgs map[string]*work
 			byImportPath[importPath] = pkg
 		}
 	}
-	for importPath, p := range workspacePkgs {
-		addPackage(importPath, modulePathOf(p.listed), p.listed.Dir)
+	for _, dirPath := range slices.Sorted(maps.Keys(workspacePkgs)) {
+		listed := workspacePkgs[dirPath].listed
+		addPackage(listed.PkgPath, modulePathOf(listed), dirPath)
 	}
 	absPaths := slices.SortedFunc(maps.Keys(files), func(a, b string) int {
 		return cmp.Compare(filepath.Dir(a), filepath.Dir(b))
@@ -213,8 +278,8 @@ func packagesByImportPath(files map[string]*File, workspacePkgs map[string]*work
 		}
 		byFolder[dirPath].Files[filepath.Base(absPath)] = files[absPath]
 	}
-	for _, p := range workspacePkgs {
-		byFolder[p.listed.Dir].addListErrors(p.listErrors)
+	for dirPath, p := range workspacePkgs {
+		byFolder[dirPath].addListErrors(p.listErrors)
 	}
 	return byImportPath
 }
@@ -239,52 +304,36 @@ func parseFile(cfg Config, absPath string) (*File, error) {
 	return file, nil
 }
 
-// parseWorkspace parses each Go file below cfg.RootDir, also a file that only
-// the overlay has. It skips the vendor folders, and each file and folder whose
-// name starts with "." or "_". It also skips a file that it cannot read.
-func parseWorkspace(cfg Config) map[string]*File {
+// parseFiles parses the files at absPaths, and gives them by absolute path. It
+// skips a file that it cannot read.
+func parseFiles(cfg Config, absPaths []string) map[string]*File {
 	files := map[string]*File{}
-	parse := func(absPath string) {
-		isParsed := files[absPath] != nil
-		if isParsed || !strings.HasSuffix(absPath, ".go") {
-			return
+	for _, absPath := range absPaths {
+		if cfg.Context.Err() != nil {
+			break // the load fails
 		}
 		if file, err := parseFile(cfg, absPath); err == nil {
 			files[absPath] = file
 		}
 	}
-	isSkipped := func(name string) bool {
-		return name == "vendor" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")
-	}
+	return files
+}
 
-	for absPath := range cfg.Overlay {
-		if !isAtOrBelow(absPath, cfg.RootDir) {
+// reportFailedRuns adds a diagnostic for each failed run of go list to the
+// first package by path in the folder of the run or below it. When there is no
+// such package, no diagnostic tells the failure.
+func reportFailedRuns(pkgs map[string]*Package, runs []*goListRun) {
+	sortedPkgs := slices.SortedFunc(maps.Values(pkgs), func(a, b *Package) int { return cmp.Compare(a.DirPath, b.DirPath) })
+	for _, run := range runs {
+		if run.err == nil {
 			continue
 		}
-		relPath, _ := filepath.Rel(cfg.RootDir, absPath) // isAtOrBelow excludes the error
-		hasSkippedName := slices.ContainsFunc(strings.Split(filepath.ToSlash(relPath), "/"), isSkipped)
-		if !hasSkippedName {
-			parse(absPath)
+		firstIndex := slices.IndexFunc(sortedPkgs, func(pkg *Package) bool { return isAtOrBelow(pkg.DirPath, run.dir) })
+		if firstIndex >= 0 {
+			pkg := sortedPkgs[firstIndex]
+			pkg.Diagnostics = append(pkg.Diagnostics, Diagnostic{Kind: DiagList, Msg: fmt.Sprintf("go list failed: %s. Tell the user.", strings.TrimSpace(run.err.Error()))})
 		}
 	}
-	// os.DirFS follows a root that is a symbolic link. filepath.WalkDir does not.
-	_ = fs.WalkDir(os.DirFS(cfg.RootDir), ".", func(relPath string, entry fs.DirEntry, err error) error {
-		isRoot := relPath == "."
-		switch {
-		case cfg.Context.Err() != nil:
-			return fs.SkipAll // the load fails
-		case err != nil:
-			return nil // a folder that it cannot read has no files
-		case !isRoot && isSkipped(entry.Name()):
-			if entry.IsDir() {
-				return fs.SkipDir
-			}
-		case !entry.IsDir():
-			parse(filepath.Join(cfg.RootDir, relPath))
-		}
-		return nil
-	})
-	return files
 }
 
 // resolveImportPath gives the import path of the folder dirPath, and the path

@@ -90,6 +90,70 @@ func TestEmptyResultsSerializeAsArrays(t *testing.T) {
 	check("ResolveFiles", w.ResolveFiles(context.Background(), nil))
 }
 
+// TestFindAcrossModules looks in the module app for the uses and the
+// implementors of an interface of the module other/thing. In the case
+// "replace", app imports it by a path that the go.mod file of other/thing does
+// not have.
+func TestFindAcrossModules(t *testing.T) {
+	const appMod = "module app\n\ngo 1.24\n"
+	for _, test := range []struct{ name, imported, goMod, goWork string }{
+		{
+			name:     "replace",
+			imported: "local/thing",
+			goMod:    appMod + "\nrequire local/thing v0.0.0\n\nreplace local/thing => ROOT/thing\n", // an absolute path
+		},
+		{
+			name:     "go.work",
+			imported: "other/thing",
+			goMod:    appMod,
+			goWork:   "go 1.24\n\nuse .\n\nuse ./thing\n",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "thing"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "go.mod"), strings.ReplaceAll(test.goMod, "ROOT", dir))
+			if test.goWork != "" {
+				writeFile(t, filepath.Join(dir, "go.work"), test.goWork)
+			}
+			writeFile(t, filepath.Join(dir, "app.go"),
+				"package app\n\nimport \""+test.imported+"\"\n\n"+
+					"type Impl struct{}\n\nfunc (Impl) Do(thing.Arg) {}\n\nvar _ thing.Doer = Impl{}\n")
+			writeFile(t, filepath.Join(dir, "thing", "go.mod"), "module other/thing\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(dir, "thing", "thing.go"),
+				"package thing\n\ntype Arg struct{}\n\ntype Doer interface{ Do(Arg) }\n")
+
+			w := NewWorkspace(dir)
+			if _, err := w.Rebuild(context.Background()); err != nil {
+				t.Fatalf("Rebuild: %v", err)
+			}
+			const doer = "other/thing/thing.go:Doer"
+			references, err := w.FindReferences(doer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(references) != 1 || references[0].Target != "app/app.go:_" {
+				t.Errorf("FindReferences = %+v, want app/app.go:_", references)
+			}
+			_, implementors, err := w.FindImplementors(doer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(implementors) != 1 || implementors[0].Target != "app/app.go:Impl" {
+				t.Errorf("FindImplementors = %+v, want app/app.go:Impl", implementors)
+			}
+
+			// The import path of the replace directive is not a target. It
+			// must not give the same files a second time.
+			if files := w.ResolveFiles(context.Background(), []string{"local/thing"}); len(files) != 1 || files[0].Error == "" {
+				t.Errorf("ResolveFiles(local/thing) = %+v, want an error entry", files)
+			}
+		})
+	}
+}
+
 // TestFindImplementors exercises the real loader: satisfaction is a
 // go/types computation over method sets, not something a hand-built
 // fixture can stand in for.
