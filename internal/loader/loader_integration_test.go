@@ -17,7 +17,7 @@ func TestLoadSandbox(t *testing.T) {
 	sandboxDir := filepath.Join(moduleRoot(t), "testdata", "sandbox")
 	cfg := Config{Context: context.Background(), RootDir: sandboxDir, Fset: token.NewFileSet()}
 
-	result, err := Load(cfg, false, "./...")
+	result, err := Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}

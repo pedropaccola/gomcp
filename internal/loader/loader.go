@@ -218,12 +218,7 @@ func (ar *adhocResolver) resolve() (map[string]*ast.File, map[string][]byte, map
 	parseErrs := make(map[string]error)
 	meta := make(map[string]FileMeta, len(paths))
 	for absPath, content := range src {
-		astFile, err := parser.ParseFile(
-			ar.cfg.Fset,
-			absPath,
-			content,
-			parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution,
-		)
+		astFile, err := parseFile(ar.cfg.Fset, absPath, content)
 		files[absPath] = astFile
 		if err != nil {
 			parseErrs[absPath] = err
@@ -347,16 +342,16 @@ type packageIdentity struct {
 // and resolves every matched package's own compiled file content,
 // preferring cfg.Overlay's content over disk for any path already
 // present there.
-// For an internal load (external false), Load additionally discovers
-// every ignored, hidden, or orphaned .go file under patterns' own
-// directories, including entire directories with no buildable Go
-// source never reported by go/packages, parses each file standalone,
-// and resolves its import path via, in priority order:
+// Load additionally discovers every ignored, hidden, or orphaned .go
+// file under patterns' own directories, including entire directories
+// with no buildable Go source never reported by go/packages, parses
+// each file standalone, and resolves its import path via, in priority
+// order:
 // - sharing a directory with an already-compiled package
 // - the vendor/ convention
 // - a go.mod/go.work replace directive targeting its directory
 // - the nearest enclosing go.mod's module path.
-func Load(cfg Config, external bool, patterns ...string) (Result, error) {
+func Load(cfg Config, patterns ...string) (Result, error) {
 	srcPkgs, err := packages.Load(&packages.Config{
 		Mode:    packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedModule | packages.NeedForTest | packages.NeedImports,
 		Context: cfg.Context,
@@ -378,9 +373,6 @@ func Load(cfg Config, external bool, patterns ...string) (Result, error) {
 		return Result{}, err
 	}
 	result := Result{LoadedPkgs: srcPkgs, Src: src}
-	if external {
-		return result, nil
-	}
 
 	res := NewAdhocResolver(cfg, srcPkgs)
 	if err := res.discover(patterns); err != nil {
@@ -395,6 +387,40 @@ func Load(cfg Config, external bool, patterns ...string) (Result, error) {
 	result.AdhocMeta = adhocMeta
 	result.AdhocParseErrors = adhocParseErrs
 	return result, nil
+}
+
+// LoadExternal loads the packages at importPaths as syntax: it makes no
+// type information and leaves out their tests. go/packages only lists
+// the packages. LoadExternal parses their GoFiles itself, so a package
+// that uses cgo has its original files, not the files that cgo makes.
+// A file with a syntax error keeps its partial syntax tree, and the
+// result does not report the error.
+func LoadExternal(cfg Config, importPaths ...string) (Result, error) {
+	srcPkgs, err := packages.Load(&packages.Config{
+		Mode:    packages.NeedName | packages.NeedFiles | packages.NeedModule,
+		Context: cfg.Context,
+		Dir:     cfg.RootDir,
+		Overlay: cfg.Overlay,
+	}, importPaths...)
+	if err != nil {
+		return Result{}, fmt.Errorf("load failed: %w", err)
+	}
+
+	var paths []string
+	for _, srcPkg := range srcPkgs {
+		paths = append(paths, srcPkg.GoFiles...)
+	}
+	src, err := readFileSource(paths, cfg.Overlay)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, srcPkg := range srcPkgs {
+		for _, absPath := range srcPkg.GoFiles {
+			astFile, _ := parseFile(cfg.Fset, absPath, src[absPath])
+			srcPkg.Syntax = append(srcPkg.Syntax, astFile)
+		}
+	}
+	return Result{LoadedPkgs: srcPkgs, Src: src}, nil
 }
 
 // NewAdhocResolver seeds an adhocResolver from srcPkgs' own already-compiled
@@ -449,6 +475,12 @@ func isVendored(absPath string) bool {
 		}
 	}
 	return false
+}
+
+// parseFile parses src with its comments. A file with a syntax error
+// gives its partial syntax tree and an error with each syntax error.
+func parseFile(fset *token.FileSet, absPath string, src []byte) (*ast.File, error) {
+	return parser.ParseFile(fset, absPath, src, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
 }
 
 // readFileSource resolves each path's content, preferring overlay's content

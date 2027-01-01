@@ -5,8 +5,51 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
+
+// TestLoadExternalGivesTheFilesOfTheBuild loads a package with each kind
+// of file. The result has its original files: the cgo file, not what cgo
+// makes of it, and the file with a syntax error. It has neither the test
+// file nor the file that the build excludes.
+func TestLoadExternalGivesTheFilesOfTheBuild(t *testing.T) {
+	t.Setenv("CGO_ENABLED", "1")
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module externaltest\n\ngo 1.23\n")
+	contents := map[string]string{
+		"plain.go":      "package pkg\n\nconst Plain = 1\n",
+		"cgo.go":        "package pkg\n\nimport \"C\"\n\nconst Cgo = 2\n",
+		"broken.go":     "package pkg\n\nconst Broken = 3\n\nfunc {\n",
+		"plain_test.go": "package pkg\n\nconst InTest = 4\n",
+		"excluded.go":   "//go:build ignore\n\npackage pkg\n\nconst Excluded = 5\n",
+	}
+	for name, content := range contents {
+		writeFile(t, filepath.Join(dir, "pkg", name), content)
+	}
+
+	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
+	result, err := LoadExternal(cfg, "externaltest/pkg")
+	if err != nil {
+		t.Fatalf("LoadExternal: %v", err)
+	}
+	if len(result.LoadedPkgs) != 1 {
+		t.Fatalf("LoadedPkgs = %v, want one package", result.LoadedPkgs)
+	}
+	var got []string
+	for _, astFile := range result.LoadedPkgs[0].Syntax {
+		absPath := cfg.Fset.File(astFile.FileStart).Name()
+		name := filepath.Base(absPath)
+		got = append(got, name)
+		if src := string(result.Src[absPath]); src != contents[name] {
+			t.Errorf("Src of %s = %q, want %q", name, src, contents[name])
+		}
+	}
+	slices.Sort(got)
+	if want := []string{"broken.go", "cgo.go", "plain.go"}; !slices.Equal(got, want) {
+		t.Errorf("files = %v, want %v", got, want)
+	}
+}
 
 func TestLoadIgnoredFilePrefersOverlay(t *testing.T) {
 	dir := t.TempDir()
@@ -17,7 +60,7 @@ func TestLoadIgnoredFilePrefersOverlay(t *testing.T) {
 	dirty := []byte("//go:build windows\n\npackage pkg\n\nconst WindowsOnly = 999\n")
 
 	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet(), Overlay: map[string][]byte{absPath: dirty}}
-	result, err := Load(cfg, false, "./...")
+	result, err := Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -35,7 +78,7 @@ func TestLoadNonRecursivePattern(t *testing.T) {
 	writeFile(t, nested, "//go:build ignore\n\npackage sub\n\nfunc Orphan() {}\n")
 
 	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := Load(cfg, false, "./pkg")
+	result, err := Load(cfg, "./pkg")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -56,7 +99,7 @@ func TestLoadOrphanAdhocDirectory(t *testing.T) {
 	writeFile(t, absPath, "//go:build ignore\n\npackage scratch\n\nfunc Scratch() {}\n")
 
 	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := Load(cfg, false, "./...")
+	result, err := Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -84,7 +127,7 @@ func TestLoadOverlayActivatesFileNoDoubleCount(t *testing.T) {
 	overlay := map[string][]byte{wasIgnoredPath: []byte("package pkg\n\nconst WasIgnored = 999\n")}
 
 	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet(), Overlay: overlay}
-	result, err := Load(cfg, false, "./...")
+	result, err := Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -110,7 +153,7 @@ func TestLoadOverlayExcludesFileAdhoc(t *testing.T) {
 	overlay := map[string][]byte{maybePath: []byte("//go:build ignore\n\npackage pkg\n\nconst Maybe = 999\n")}
 
 	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet(), Overlay: overlay}
-	result, err := Load(cfg, false, "./...")
+	result, err := Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -136,7 +179,7 @@ func TestLoadReplaceDirective(t *testing.T) {
 	writeFile(t, absPath, "//go:build ignore\n\npackage thing\n\nfunc Orphan() {}\n")
 
 	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := Load(cfg, false, "./...")
+	result, err := Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -171,7 +214,7 @@ func TestLoadResolvesIgnoredFiles(t *testing.T) {
 	writeFile(t, filepath.Join(pkgDir, "_underscore.go"), "package pkg\n\nconst Underscore = 8\n")
 
 	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := Load(cfg, false, "./...")
+	result, err := Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -208,23 +251,6 @@ func TestLoadResolvesIgnoredFiles(t *testing.T) {
 	}
 }
 
-// TestLoadSkipsAdhocForExternal confirms an external load never
-// discovers or resolves adhoc files — a dependency's own ignored/hidden
-// files are never a concern.
-func TestLoadSkipsAdhocForExternal(t *testing.T) {
-	cfg := Config{Context: context.Background(), RootDir: t.TempDir(), Fset: token.NewFileSet()}
-	result, err := Load(cfg, true, "fmt")
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if len(result.LoadedPkgs) == 0 {
-		t.Fatal("LoadedPkgs empty, want fmt")
-	}
-	if result.AdhocFiles != nil || result.AdhocMeta != nil || result.AdhocSrc != nil || result.AdhocParseErrors != nil {
-		t.Errorf("external load populated adhoc fields: %+v", result)
-	}
-}
-
 // TestLoadSkipsVendoredFiles pins that vendored code never enters the
 // workspace as adhoc source. It is a dependency, reached on demand as
 // an external package; "./..." excludes it and so does discovery.
@@ -236,7 +262,7 @@ func TestLoadSkipsVendoredFiles(t *testing.T) {
 	writeFile(t, absPath, "//go:build ignore\n\npackage foo\n\nfunc Bar() {}\n")
 
 	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := Load(cfg, false, "./...")
+	result, err := Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}

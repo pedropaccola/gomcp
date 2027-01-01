@@ -36,24 +36,24 @@ type compiledGroup struct {
 	xtest      *PackageVariant
 }
 
-// InstallExternal loads patterns as read-only dependencies, replacing
+// InstallExternal loads importPaths as read-only dependencies, replacing
 // every ExternalPackage the load covers. Errors when the load produced
 // no installable package at all, since go/packages reports an
 // unresolvable import path as an ordinary package rather than as a
 // failure.
-func (w *Workspace) InstallExternal(ctx context.Context, patterns ...string) error {
-	res, err := loader.Load(loader.Config{
+func (w *Workspace) InstallExternal(ctx context.Context, importPaths ...string) error {
+	res, err := loader.LoadExternal(loader.Config{
 		Context: ctx,
 		RootDir: w.rootDir,
 		Fset:    w.fset,
 		Overlay: w.vfs.DirtyFilesOverlay(w.internalPkgs),
-	}, true, patterns...)
+	}, importPaths...)
 	if err != nil {
 		return err
 	}
 	builtPkgs := w.buildExternalPackages(res.LoadedPkgs, res.Src)
 	if len(builtPkgs) == 0 {
-		return fmt.Errorf("fail to build a valid external package: %q", strings.Join(patterns, ", "))
+		return fmt.Errorf("fail to build a valid external package: %q", strings.Join(importPaths, ", "))
 	}
 	w.installExternalPackages(builtPkgs)
 	return nil
@@ -69,7 +69,7 @@ func (w *Workspace) InstallInternal(ctx context.Context, patterns ...string) err
 		RootDir: w.rootDir,
 		Fset:    w.fset,
 		Overlay: w.vfs.DirtyFilesOverlay(w.internalPkgs),
-	}, false, patterns...)
+	}, patterns...)
 	if err != nil {
 		return err
 	}
@@ -150,18 +150,13 @@ func (w *Workspace) buildCompiledGroups(validPkgs map[string]*packages.Package, 
 	return groups
 }
 
-// buildExternalPackages converts every Standard variant into its
-// ExternalPackage, keyed by import path. A dependency's own test
-// variants are never installed, so they're dropped here, as is a
-// pattern that resolved to no Go source at all, which go/packages
-// reports as an ordinary package carrying only an error.
-// Type information is deliberately not retained.
+// buildExternalPackages converts each loaded package into its
+// ExternalPackage, keyed by import path. It drops a package that has no
+// syntax. go/packages reports an import path that it cannot resolve as
+// such a package, with an error.
 func (w *Workspace) buildExternalPackages(srcPkgs []*packages.Package, src map[string][]byte) map[string]*ExternalPackage {
 	external := make(map[string]*ExternalPackage)
 	for _, srcPkg := range srcPkgs {
-		if classifyPkgVariant(srcPkg) != Standard {
-			continue
-		}
 		if len(srcPkg.Syntax) == 0 {
 			continue // nothing to read: never installable
 		}
