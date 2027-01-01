@@ -25,12 +25,9 @@ const (
 // had its import path derived.
 type AdhocReason string
 
-// Config is Load's input: the module root to load within, the shared
-// token.FileSet to parse into, the overlay content to prefer over disk,
-// and the context governing the underlying go/packages.Load call.
-// Supplied fresh on every call — nothing here is retained between
-// calls, so a caller's own Fset/Overlay reassignment is always reflected
-// on its very next call.
+// Config is the input of Load and LoadExternal. RootDir is the folder
+// where go/packages runs. The load parses into Fset, and Overlay wins
+// over the disk. The loader keeps nothing of it between two calls.
 type Config struct {
 	Context context.Context
 	RootDir string
@@ -46,17 +43,17 @@ type FileMeta struct {
 	Reason     AdhocReason
 }
 
-// Result is Load's output. LoadedPkgs and Src always cover every
-// go/packages-compiled file, keyed by absPath. AdhocFiles/AdhocSrc cover
-// every ignored, hidden, or orphaned .go file Load additionally
-// discovered — files go/packages never reports at all — with AdhocMeta
-// carrying each one's resolved import path and how it was derived, and
-// AdhocParseErrors one entry per adhoc path that failed to parse cleanly
-// (parser.ParseFile still returns a best-effort partial AST for those,
-// so a parse error is never a reason a path is missing from AdhocFiles).
-// An external load never populates any of the Adhoc* fields: a
-// dependency's own ignored/hidden files are never discovered or
-// resolved.
+// Result is the output of Load and LoadExternal. LoadedPkgs and Src
+// always cover every file of the build, Src keyed by absPath.
+// AdhocFiles/AdhocSrc cover every ignored, hidden, or orphaned .go file
+// Load additionally discovered — files go/packages never reports at all
+// — with AdhocMeta carrying each one's resolved import path and how it
+// was derived, and AdhocParseErrors one entry per adhoc path that failed
+// to parse cleanly (parser.ParseFile still returns a best-effort partial
+// AST for those, so a parse error is never a reason a path is missing
+// from AdhocFiles).
+// LoadExternal never populates any of the Adhoc* fields: a dependency's
+// own ignored/hidden files are never discovered or resolved.
 type Result struct {
 	LoadedPkgs       []*packages.Package
 	Src              map[string][]byte

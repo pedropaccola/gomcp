@@ -51,9 +51,8 @@ func TestExternalPackage(t *testing.T) {
 	if file.Access != AccessRead {
 		t.Errorf("Access = %v, want AccessRead", file.Access)
 	}
-	// A dependency is type-checked in its own load session, which the
-	// workspace deliberately discards — so no external file reports as
-	// type-checked, and no finder will resolve objects in one.
+	// The loader loads an external package as syntax only, so its files
+	// have no type information.
 	if file.IsTypeChecked() {
 		t.Error("IsTypeChecked() = true, want false")
 	}

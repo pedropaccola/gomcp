@@ -176,9 +176,8 @@ func (w *Workspace) buildExternalPackages(srcPkgs []*packages.Package, src map[s
 
 // buildFiles builds a Files map keyed by basename from srcPkg's parsed
 // syntax, pairing each file with its own source bytes, type
-// information, and diagnostics. typesInfo may be nil, for a package
-// whose type information the workspace does not retain. fileDiags may
-// be nil.
+// information, and diagnostics. typesInfo is nil for an external
+// package, which has syntax only. fileDiags may be nil.
 func (w *Workspace) buildFiles(srcPkg *packages.Package, src map[string][]byte, typesInfo *types.Info, fileDiags map[string][]FileDiagnostic) map[string]*Syntax {
 	files := make(map[string]*Syntax, len(srcPkg.Syntax))
 	for _, astFile := range srcPkg.Syntax {

@@ -30,7 +30,7 @@ give it after "In code:".
 
 | Word | Meaning | Not |
 | --- | --- | --- |
-| load | One read of packages from the disk and the overlay. In code: `loader.Load`. | fetch, scan |
+| load | One read of packages from the disk and the overlay. In code: `loader.Load`, `loader.LoadExternal`. | fetch, scan |
 | install | The step that puts the packages of a load into the workspace. In code: `InstallInternal`, `InstallExternal`. | register |
 | rebuild | A load and an install of the full workspace. The tool is `disk_reload`. In code: `Rebuild`. | bootstrap, refresh |
 | overlay | The content in memory that wins over the disk in a load. In code: `OverlayFS`. | vfs, buffer |

@@ -508,10 +508,10 @@ func (sk SymbolKind) String() string {
 	return names[sk]
 }
 
-// Syntax is one source file's parsed content — either a real syntax
-// file behind a compiled PackageVariant/ExternalPackage's own
-// type-checking session, or a standalone-parsed adhoc file, in which
-// case Reason explains how its import path was derived.
+// Syntax is the parsed content of one source file. The file belongs to
+// a type-checked PackageVariant, to an ExternalPackage, which has syntax
+// only, or to no build. In the last case it is an adhoc file, and Reason
+// tells how the loader found its import path.
 type Syntax struct {
 	Name    string // bar.go
 	AbsPath string // /abs/path/to/foo/bar.go
