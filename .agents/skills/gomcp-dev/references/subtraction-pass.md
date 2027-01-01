@@ -115,6 +115,8 @@ user of gomcp pays for them. Look for these candidates first:
   "Candidates").
 - A rewrite of a test that makes it less exact. The test can then miss a
   break.
+- A rewrite of a test that tells less when it fails. For example, without
+  `t.Run`, a `t.Fatal` in one row stops the rows after it.
 - A shared test fixture in place of a few lines of a test, when the fixture
   does more than the test needs. The test then does not show what it needs.
 - A check of an error that later code also catches, when the message of the
