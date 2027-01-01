@@ -14,6 +14,7 @@ description: Rules for a change to gomcp itself, in this repository. Load this s
 | [references/tests.md](references/tests.md) | Before you write or change a test. |
 | [references/code-review.md](references/code-review.md) | Before you write or change code. Write code by its criteria. |
 | [references/subtraction-pass.md](references/subtraction-pass.md) | When the size test fails, or the user asks for a subtraction pass. |
+| [references/reviews.md](references/reviews.md) | Before a change goes to main, and after the report of a review. |
 
 Brief each dev agent with
 [references/dev-agent-rules.md](references/dev-agent-rules.md), by its
@@ -48,7 +49,7 @@ Put each rule only in the text that its reader loads. Before you add a rule,
 search `AGENTS.md` and this skill for it. The server instructions and the
 tool descriptions are texts too, and each session of each user pays for them.
 
-## Reviews
+## Dev agents
 
 Give one dev agent at most about 15 items. Run one dev agent at a time, in the
 main checkout: all agents share one gomcp server, and it sees no worktree.
@@ -57,28 +58,5 @@ Call `disk_flush` before a review starts, and change nothing until it ends.
 When the size test fails, tell the user. Only the user lets a baseline grow
 with no subtraction pass.
 
-Before a change goes to main, review it in this order. Each review is one
-agent with one task. A change goes to main only with the OK of the user.
-
-1. Give the change to a review agent, with the brief
-   `references/code-review.md`. Apply its fixes.
-2. When the change has a text, give the change with these fixes to a
-   language review agent, with the brief `references/language-review.md`.
-   Apply its fixes.
-
-Tell each agent to read its brief, by its absolute path.
-Give it what the brief asks for.
-
-After a report:
-
-- Apply each must-fix finding.
-- Apply each should-fix finding and each note, with one exception. Do not
-  apply a finding that is wrong, makes the change harder to understand, or
-  adds complexity for a small gain.
-- For a finding with a glossary cause other than none, correct the glossary
-  row first. Then make the text agree with the row.
-- Give the user each finding that you did not apply, with its reason.
-- Apply a removal that the review agent lists, if the tests show that the
-  behavior stays. For a removed test, obey "Not candidates" of
-  `references/subtraction-pass.md`.
-- Send the fixes back to the same agent for a short check.
+A change goes to main only with the OK of the user, after the reviews of
+[references/reviews.md](references/reviews.md).

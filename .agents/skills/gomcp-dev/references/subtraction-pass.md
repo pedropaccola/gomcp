@@ -18,8 +18,8 @@ the pass scope (see the glossary), not a diff.
 3. Give one dev agent whole run groups of the report, at most about 15
    selected candidates, and no other work. Split a run group only when it
    has more than about 15. Tell the dev agent to read this reference and to
-   do step 4. Then do the reviews of its commits (see "Reviews" in
-   `SKILL.md`). Start the next dev agent after the fixes.
+   do step 4. Then do the reviews of its commits (see `reviews.md`).
+   Start the next dev agent after the fixes.
 4. The dev agent reads the file of a candidate and the code around it before it
    applies the candidate. It drops a candidate that "Not candidates" or "Rules"
    refuses. It applies only the selected candidates. It makes one commit for
@@ -88,6 +88,9 @@ user of gomcp pays for them. Look for these candidates first:
   row to `subjects` in `tests/fitness/subjects_test.go`.
 - A function of our own that the standard library or `golang.org/x/tools`
   already has.
+- A swap of one idiom for another that makes the code simpler, also when it
+  saves only one line. The swap removes a nested level or a flag, or it
+  replaces a loop with a function of the standard library.
 - A rule that two texts give. Keep it in one text.
 - A test that only checks the order of calls, or that another test covers.
 - A comment that tells what the next line does, when the name already tells
@@ -105,6 +108,14 @@ user of gomcp pays for them. Look for these candidates first:
   of one concept, and a move into its subject home. Count the lines that the
   new function adds.
 - A merge that gives a function a complex signature (see "Candidates").
+- A merge of two simple loops over the same list into one loop that does two
+  things. Two loops with one task each are simpler to read.
+- A swap of one idiom for another that does not make the code simpler (see
+  "Candidates").
+- A rewrite of a test that makes it less exact. The test can then miss a
+  break.
+- A shared test fixture in place of a few lines of a test, when the fixture
+  does more than the test needs. The test then does not show what it needs.
 - A check of an error that later code also catches, when the message of the
   check tells more about the cause or what to do.
 - An early return that prevents a read which can fail, also when the result
@@ -114,6 +125,8 @@ user of gomcp pays for them. Look for these candidates first:
 - A function whose name or doc comment gives a concept or a reason that the
   call site does not give.
 - A comment that gives a precondition, or the reason for an exception.
+- A comment that tells why the code discards a result. Without it, the
+  discard looks like a mistake.
 - An inline that makes the call site harder to read.
 - An inline that moves a fact out of the package that owns it.
 - An inline of one function of a pair (see "Candidates").
