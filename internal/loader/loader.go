@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"os"
 	"path"
@@ -33,6 +34,13 @@ type Config struct {
 	RootDir string
 	Fset    *token.FileSet
 	Overlay map[string][]byte
+}
+
+// File is one parsed Go file. A file with a syntax error has its partial
+// syntax tree.
+type File struct {
+	Syntax       *ast.File
+	SyntaxErrors scanner.ErrorList
 }
 
 // FileMeta is one adhoc file's resolved identity.
@@ -335,10 +343,10 @@ type packageIdentity struct {
 	modulePath string
 }
 
-// Load runs go/packages.Load against patterns, appending into cfg.Fset,
-// and resolves every matched package's own compiled file content,
-// preferring cfg.Overlay's content over disk for any path already
-// present there.
+// Load lists the packages that match patterns, and parses and type-checks
+// their files. The content of cfg.Overlay wins over the disk. A package
+// that uses cgo has its original files. Load does not fail for a package
+// with errors: its Errors has them.
 // Load additionally discovers every ignored, hidden, or orphaned .go
 // file under patterns' own directories, including entire directories
 // with no buildable Go source never reported by go/packages, parses
@@ -349,11 +357,13 @@ type packageIdentity struct {
 // - a go.mod/go.work replace directive targeting its directory
 // - the nearest enclosing go.mod's module path.
 func Load(cfg Config, patterns ...string) (Result, error) {
-	srcPkgs, err := packages.Load(&packages.Config{
-		Mode:    packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedModule | packages.NeedForTest | packages.NeedImports,
+	listed, err := packages.Load(&packages.Config{
+		// A mode that needs compiled files makes the go command compile the
+		// packages. Without NeedEmbedFiles, go list does not report a
+		// go:embed pattern that matches no file.
+		Mode:    packages.NeedName | packages.NeedFiles | packages.NeedImports | packages.NeedDeps | packages.NeedModule | packages.NeedForTest | packages.NeedEmbedFiles,
 		Context: cfg.Context,
 		Dir:     cfg.RootDir,
-		Fset:    cfg.Fset,
 		Tests:   true,
 		Overlay: cfg.Overlay,
 	}, patterns...)
@@ -361,11 +371,7 @@ func Load(cfg Config, patterns ...string) (Result, error) {
 		return Result{}, fmt.Errorf("load failed: %w", err)
 	}
 
-	var compiled []string
-	for _, srcPkg := range srcPkgs {
-		compiled = append(compiled, srcPkg.CompiledGoFiles...)
-	}
-	src, err := readFileSource(compiled, cfg.Overlay)
+	srcPkgs, src, err := checkPackages(cfg, listed)
 	if err != nil {
 		return Result{}, err
 	}
@@ -420,11 +426,8 @@ func LoadExternal(cfg Config, importPaths ...string) (Result, error) {
 	return Result{LoadedPkgs: srcPkgs, Src: src}, nil
 }
 
-// NewAdhocResolver seeds an adhocResolver from srcPkgs' own already-compiled
-// files and directories, so discover/resolve never re-examine what
-// go/packages already settled. The synthetic go-test binary variant
-// (Name="main", PkgPath="foo.test") is skipped when seeding
-// dirToCompiledDir.
+// NewAdhocResolver gives an adhocResolver that knows the files and the
+// folders of srcPkgs, so it does not look at them again.
 func NewAdhocResolver(cfg Config, srcPkgs []*packages.Package) *adhocResolver {
 	r := &adhocResolver{
 		cfg:                     cfg,
@@ -435,11 +438,8 @@ func NewAdhocResolver(cfg Config, srcPkgs []*packages.Package) *adhocResolver {
 		candidateFiles:          make(map[string]bool),
 	}
 	for _, srcPkg := range srcPkgs {
-		for _, absPath := range srcPkg.CompiledGoFiles {
+		for _, absPath := range srcPkg.GoFiles {
 			r.alreadyResolvedFiles[absPath] = true
-		}
-		if srcPkg.ForTest == "" && srcPkg.Name == "main" && strings.HasSuffix(srcPkg.PkgPath, ".test") {
-			continue // synthetic go-test binary, not a real import path
 		}
 		importPath := srcPkg.PkgPath
 		if srcPkg.ForTest != "" {

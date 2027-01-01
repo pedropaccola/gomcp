@@ -371,6 +371,8 @@ func (s *Symbol) Doc() string {
 // specs. Names sharing a single spec ("var a, b = 1, f()") share that
 // node, and so report alike. Nothing narrower exists to scope to when
 // one expression supplies several names.
+// obj is a declared object. A use of a method or a field of an
+// instantiated generic type is a reference to the declared one.
 func (s *Symbol) IsReferenceOf(obj types.Object) bool {
 	if s.TypesInfo == nil {
 		return false
@@ -380,7 +382,9 @@ func (s *Symbol) IsReferenceOf(obj types.Object) bool {
 		if found {
 			return false
 		}
-		if ident, ok := n.(*ast.Ident); ok && s.TypesInfo.Uses[ident] == obj {
+		ident, ok := n.(*ast.Ident)
+		isReference := ok && originOf(s.TypesInfo.Uses[ident]) == obj
+		if isReference {
 			found = true
 		}
 		return !found
@@ -645,6 +649,18 @@ func newSymbolKind(tok token.Token) (SymbolKind, bool) {
 	default:
 		return KindUnknown, false
 	}
+}
+
+// originOf gives the declared method or field for one of an instantiated
+// generic type, and gives each other object back.
+func originOf(obj types.Object) types.Object {
+	switch obj := obj.(type) {
+	case *types.Func:
+		return obj.Origin()
+	case *types.Var:
+		return obj.Origin()
+	}
+	return obj
 }
 
 // recvTypeName extracts a method's receiver type name, unwrapping a

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/types"
 	"maps"
 	"os"
 	"path/filepath"
@@ -220,7 +221,7 @@ func TestFindImplementors(t *testing.T) {
 
 // TestFindMethods exercises the real loader: method sets and alias
 // resolution are go/types facts, and object identity only holds within
-// one packages.Load session.
+// one load.
 func TestFindMethods(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "core"), 0o755); err != nil {
@@ -241,7 +242,8 @@ func TestFindMethods(t *testing.T) {
 			"type MyIface Iface\n\n"+
 			"type Num = int\n\n"+
 			"type Box[T any] struct{ v T }\n\n"+
-			"func (b *Box[T]) Get() T { return b.v }\n")
+			"func (b *Box[T]) Get() T { return b.v }\n\n"+
+			"type IntBox = Box[int]\n")
 	writeFile(t, filepath.Join(dir, "core", "more.go"),
 		"package core\n\nfunc (b *Base) OtherFileMethod() string { return \"o\" }\n")
 	writeFile(t, filepath.Join(dir, "core", "ignored.go"),
@@ -342,12 +344,15 @@ func TestFindMethods(t *testing.T) {
 	})
 
 	t.Run("generic receiver resolves", func(t *testing.T) {
-		_, got, err := w.FindMethods("methtest/core/core.go:Box")
-		if err != nil {
-			t.Fatalf("FindMethods: %v", err)
-		}
-		if len(got) != 1 || !targetsOf(t, got)["methtest/core/core.go:Box.Get"] {
-			t.Errorf("got %+v, want exactly Box.Get", got)
+		// IntBox is an alias of Box[int].
+		for _, name := range []string{"Box", "IntBox"} {
+			_, got, err := w.FindMethods("methtest/core/core.go:" + name)
+			if err != nil {
+				t.Fatalf("FindMethods: %v", err)
+			}
+			if len(got) != 1 || !targetsOf(t, got)["methtest/core/core.go:Box.Get"] {
+				t.Errorf("FindMethods(%s) = %+v, want exactly Box.Get", name, got)
+			}
 		}
 	})
 
@@ -501,6 +506,76 @@ func TestFindReferences(t *testing.T) {
 			t.Errorf("err = %v, want ErrPkgNotFound", err)
 		}
 	})
+}
+
+// TestFindReferencesOfAPackageWithTests looks for the uses of a package that
+// has Test files, in the other packages and in each kind of _test.go file.
+func TestFindReferencesOfAPackageWithTests(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"core", "consumer"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module reftest\n\ngo 1.23\n")
+	writeFile(t, filepath.Join(dir, "core", "core.go"),
+		"package core\n\n"+
+			"func Target() int { return 1 }\n\n"+
+			"type Box[T any] struct{ Value T }\n\n"+
+			"func (b Box[T]) Get() T { return b.Value }\n")
+	writeFile(t, filepath.Join(dir, "core", "core_test.go"),
+		"package core\n\nfunc inTest() int { return Target() }\n")
+	writeFile(t, filepath.Join(dir, "core", "x_test.go"),
+		"package core_test\n\nimport \"reftest/core\"\n\nfunc inXTest() int { return core.Target() }\n")
+	writeFile(t, filepath.Join(dir, "consumer", "consumer.go"),
+		"package consumer\n\nimport \"reftest/core\"\n\n"+
+			"func CallsTarget() int { return core.Target() }\n\n"+
+			"func CallsGet() int { return core.Box[int]{}.Get() }\n\n"+
+			"func ReadsValue() int { return core.Box[int]{}.Value }\n")
+
+	w := NewWorkspace(dir)
+	if _, err := w.Rebuild(context.Background()); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+
+	for target, want := range map[string][]string{
+		"reftest/core/core.go:Target": {
+			"reftest/consumer/consumer.go:CallsTarget",
+			"reftest/core/core_test.go:inTest",
+			"reftest/core/x_test.go:inXTest",
+		},
+		"reftest/core/core.go:Box.Get": {"reftest/consumer/consumer.go:CallsGet"},
+	} {
+		entries, err := w.FindReferences(target)
+		if err != nil {
+			t.Fatalf("FindReferences(%s): %v", target, err)
+		}
+		var got []string
+		for _, entry := range entries {
+			got = append(got, entry.Target)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("FindReferences(%s) = %v, want %v", target, got, want)
+		}
+	}
+
+	// A field has no target of its own.
+	box := w.internalPkgs["reftest/core"].Loaded.Prod.Types.Scope().Lookup("Box")
+	field := box.Type().Underlying().(*types.Struct).Field(0)
+	consumer, err := w.internalPkgs["reftest/consumer"].FileAt("consumer.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"ReadsValue": true, "CallsGet": false} {
+		sym, err := consumer.SymbolAt("", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sym.IsReferenceOf(field); got != want {
+			t.Errorf("%s.IsReferenceOf(Box.Value) = %v, want %v", name, got, want)
+		}
+	}
 }
 
 func TestFindSymbolsMatching(t *testing.T) {

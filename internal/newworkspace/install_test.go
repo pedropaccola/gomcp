@@ -7,41 +7,7 @@ import (
 	"testing"
 
 	"github.com/pedropaccola/gomcp/internal/loader"
-	"golang.org/x/tools/go/packages"
 )
-
-func TestDedupeVariants(t *testing.T) {
-	std := &packages.Package{PkgPath: "example.com/foo", Name: "foo"}
-	internalTest := &packages.Package{PkgPath: "example.com/foo", Name: "foo", ForTest: "example.com/foo"}
-	externalTest := &packages.Package{PkgPath: "example.com/foo_test", Name: "foo_test", ForTest: "example.com/foo"}
-	testBinary := &packages.Package{PkgPath: "example.com/foo.test", Name: "main"}
-
-	// InternalTest must win the PkgPath collision with Standard whichever
-	// order go/packages happens to report them in.
-	orders := map[string][]*packages.Package{
-		"standard first":      {std, testBinary, externalTest, internalTest},
-		"internal test first": {internalTest, externalTest, testBinary, std},
-	}
-	for name, srcPkgs := range orders {
-		t.Run(name, func(t *testing.T) {
-			got := dedupeVariants(srcPkgs)
-			if len(got) != 2 {
-				t.Fatalf("dedupeVariants = %d entries, want 2 (test binary dropped): %+v", len(got), got)
-			}
-			if got["example.com/foo"] != internalTest {
-				t.Errorf("example.com/foo = %+v, want the InternalTest variant", got["example.com/foo"])
-			}
-			// ExternalTest carries its own "_test" PkgPath, so it never
-			// collides and is never dropped.
-			if got["example.com/foo_test"] != externalTest {
-				t.Errorf("example.com/foo_test = %+v, want the ExternalTest variant", got["example.com/foo_test"])
-			}
-			if _, ok := got["example.com/foo.test"]; ok {
-				t.Error("test binary was kept, want dropped")
-			}
-		})
-	}
-}
 
 func TestInstallMergesIgnoredFiles(t *testing.T) {
 	dir := t.TempDir()

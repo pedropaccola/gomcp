@@ -11,17 +11,6 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// PkgVariant represents one of 4 possible package variants the
-// go/build generates.
-type PkgVariant int
-
-const (
-	Standard PkgVariant = iota
-	TestBinary
-	InternalTest
-	ExternalTest
-)
-
 type adhocGroup struct {
 	importPath string
 	modulePath string
@@ -73,7 +62,7 @@ func (w *Workspace) InstallInternal(ctx context.Context, patterns ...string) err
 	if err != nil {
 		return err
 	}
-	compiled := w.buildCompiledGroups(dedupeVariants(res.LoadedPkgs), res.Src)
+	compiled := w.buildCompiledGroups(res.LoadedPkgs, res.Src)
 	adhoc := w.buildAdhocGroups(res.AdhocFiles, res.AdhocMeta, res.AdhocSrc, res.AdhocParseErrors)
 	w.installInternalPackages(compiled, adhoc)
 	return nil
@@ -113,12 +102,12 @@ func (w *Workspace) buildAdhocGroups(files map[string]*ast.File, meta map[string
 	return byDir
 }
 
-// buildCompiledGroups converts every deduped *packages.Package into its
-// PackageVariant, grouping by directory so a directory's Prod and XTest
-// are always available together for installInternalPackages.
-func (w *Workspace) buildCompiledGroups(validPkgs map[string]*packages.Package, src map[string][]byte) map[string]*compiledGroup {
+// buildCompiledGroups converts each package into its PackageVariant. It
+// groups them by folder, so that installInternalPackages has the Prod and
+// the XTest of a folder together.
+func (w *Workspace) buildCompiledGroups(srcPkgs []*packages.Package, src map[string][]byte) map[string]*compiledGroup {
 	byDir := make(map[string][]*packages.Package)
-	for _, srcPkg := range validPkgs {
+	for _, srcPkg := range srcPkgs {
 		byDir[srcPkg.Dir] = append(byDir[srcPkg.Dir], srcPkg)
 	}
 
@@ -137,7 +126,7 @@ func (w *Workspace) buildCompiledGroups(validPkgs map[string]*packages.Package, 
 				TypesInfo:   srcPkg.TypesInfo,
 				Diagnostics: pkgDiags,
 			}
-			if classifyPkgVariant(srcPkg) == ExternalTest {
+			if loader.IsXTest(srcPkg) {
 				group.xtest = variant
 				group.importPath, group.modulePath = srcPkg.ForTest, modulePath
 				continue
@@ -231,44 +220,4 @@ func (w *Workspace) installInternalPackages(compiled map[string]*compiledGroup, 
 		}
 		w.internalPkgs[importPath] = ip
 	}
-}
-
-// classifyPkgVariant classifies a loaded Package using the following
-// fields (requires NeedForTest mode):
-// - Standard: ForTest="" && PkgPath=foo"
-// - TestBinary:  ForTest="" && Name="main" && PkgPath="foo.test"
-// - InternalTest: ForTest=foo && PkgPath=foo
-// - ExternalTest: ForTest=foo && PkgPath=foo_test
-func classifyPkgVariant(srcPkg *packages.Package) PkgVariant {
-	switch {
-	case srcPkg.ForTest == srcPkg.PkgPath:
-		return InternalTest
-	case srcPkg.ForTest != "":
-		return ExternalTest
-	case srcPkg.Name == "main" && strings.HasSuffix(srcPkg.PkgPath, ".test"):
-		return TestBinary
-	default:
-		return Standard
-	}
-}
-
-// dedupeVariants keys srcPkgs by import path, dropping the test binary
-// and resolving the one collision go/packages produces: Standard and
-// InternalTest share a PkgPath, and InternalTest wins, since it also
-// covers the package's test files. ExternalTest carries its own
-// "<path>_test" PkgPath and never collides — buildCompiledGroups
-// rejoins it with its Standard/InternalTest sibling by directory.
-func dedupeVariants(srcPkgs []*packages.Package) map[string]*packages.Package {
-	valid := make(map[string]*packages.Package, len(srcPkgs))
-	for _, srcPkg := range srcPkgs {
-		variant := classifyPkgVariant(srcPkg)
-		if variant == TestBinary {
-			continue
-		}
-		if _, ok := valid[srcPkg.PkgPath]; ok && variant != InternalTest {
-			continue
-		}
-		valid[srcPkg.PkgPath] = srcPkg
-	}
-	return valid
 }

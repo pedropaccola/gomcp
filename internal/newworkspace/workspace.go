@@ -175,11 +175,12 @@ func (w *Workspace) FindMethods(target string) (string, []newmodel.SymbolEntrySh
 		return "", nil, fmt.Errorf("%w: %s is an interface, want a defined type", ErrInvalidSymbol, target)
 	}
 
-	// NumMethods is declared-only by definition, so promoted methods are
-	// excluded structurally rather than by a filter.
+	// Methods gives only the declared methods, not the promoted ones. An alias
+	// of an instantiated generic type names copies of the methods, so this
+	// reads the methods of the origin.
 	declaredMethods := make(map[types.Object]bool, namedType.NumMethods())
-	for i := range namedType.NumMethods() {
-		declaredMethods[namedType.Method(i)] = true
+	for method := range namedType.Origin().Methods() {
+		declaredMethods[method] = true
 	}
 
 	pkg := w.internalPkgs[t.ImportPath]
