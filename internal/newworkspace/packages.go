@@ -215,11 +215,11 @@ func (s *Symbol) IsReferenceOf(obj types.Object) bool {
 	return found
 }
 
-// Signature slices Symbol's own declaration header straight out of
-// FileSource: the func/method header up to its body's opening brace, or
-// the bare declaration line for a type/var/const member — doc comment
-// excluded either way. Never touches go/types, so it's identical for
-// type-checked and adhoc symbols alike.
+// Signature gives the declaration header of s from the source of its file:
+// the header of a function or a method up to the opening brace of its body,
+// or the declaration line of a type, a variable or a constant. It leaves out
+// the doc comment. It uses no types, so the file can be one that is not
+// type-checked.
 func (s *Symbol) Signature() string {
 	node := s.specOrDecl()
 	if node == nil {

@@ -132,7 +132,7 @@ user of gomcp pays for them. Look for these candidates first:
 - An inline of one function of a pair (see "Candidates").
 - A name that the next planned task uses. For v2, first read the `PLAN-*.md`
   files and `mutation-pipeline.md` in the root of the main checkout. An example
-  is `DependencyGraph`, which the mutations need.
+  is `ClearDirty`, which the flush needs.
 - A text that "repeats" another text, when one of its facts is not in the
   other text. Compare fact by fact. Remove only the facts that the other
   text gives.

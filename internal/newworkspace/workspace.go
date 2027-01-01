@@ -111,7 +111,7 @@ func (w *Workspace) FindImplementors(target string) (string, []newmodel.SymbolEn
 			}
 			candidate := s.TypesObject()
 			if candidate == nil {
-				continue // adhoc: no object to test
+				continue // not type-checked: no object to test
 			}
 			if candidate == ifaceObj {
 				continue // the interface's own declaration
@@ -202,7 +202,7 @@ func (w *Workspace) FindMethods(target string) (string, []newmodel.SymbolEntrySh
 // FindReferences returns every internal declaration that references the
 // symbol at target. One entry per referencing declaration, however
 // many times it references it, and never the target's own declaration.
-// Adhoc files are never scanned.
+// A file that is not type-checked gives no reference.
 func (w *Workspace) FindReferences(target string) ([]newmodel.SymbolEntryShort, error) {
 	t, err := ParseTarget(target)
 	if err != nil {
@@ -239,9 +239,9 @@ func (w *Workspace) FindReferences(target string) ([]newmodel.SymbolEntryShort, 
 }
 
 // FindSymbolsMatching returns every internal symbol whose full source
-// (doc comment, signature, and body) matches pattern. Matching is
-// textual, so compiled and adhoc files are searched alike. External
-// dependencies are never searched.
+// (doc comment, signature, and body) matches pattern. It matches the
+// text, so it also searches the files that are not type-checked. It does
+// not search the external packages.
 func (w *Workspace) FindSymbolsMatching(pattern string) ([]newmodel.SymbolEntryShort, error) {
 	if pattern == "" {
 		return []newmodel.SymbolEntryShort{}, nil

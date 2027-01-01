@@ -18,16 +18,14 @@ give it after "In code:".
 | --- | --- | --- |
 | workspace | The Go modules below the workspace root, in memory. In code: `Workspace`. | project, repository, store |
 | target | The text that names a package, a file or a symbol to a tool. Its scope is the narrowest of the three that it names. In code: `Target`, `TargetScope`, `ParseTarget`. | address, path, id |
-| internal package | A package of the workspace. In code: `InternalPackage`. | local package |
-| external package | A dependency, which the server loads at its first use and never changes. In code: `ExternalPackage`. | dependency package |
-| variant | One type-checked package of a folder: the package with its Test files, or the XTest package. In code: `PackageVariant`; `Prod` and `XTest` of `LoadedPackages`. | unit |
+| internal package | A package of the workspace: all the Go files of one folder. In code: a `Package` of `internalPkgs`. | local package |
+| external package | A dependency, which the server loads at its first use and never changes. In code: a `Package` of `externalPkgs`, with `IsExternal`. | dependency package |
 | normal file | A Go file of a package that is not a `_test.go` file. | production file, source file |
 | Test file | A `_test.go` file with the package clause of the folder's package (`package foo`): `TestGoFiles` in go list. In code: `Test`; `test` starts an unexported name. | in-package test, internal test |
 | XTest file | A `_test.go` file with `package foo_test`: `XTestGoFiles` in go list. The XTest files of a folder make its XTest package. In code: `XTest`; `xTest` starts an unexported name. | external test, `xtest` |
 | `_test.go` file | A Test file or an XTest file. In code: `TestOrXTest`. | test file |
-| adhoc file | A Go file that the loader parses but does not type-check, for example one that a build tag excludes. In code: `AdhocFolder`, `ParsedAdhoc`. | ignored file, orphan |
 | symbol | One name that a top-level declaration or a method declares. A grouped declaration holds many symbols. "Declaration" is the Go syntax. In code: `Symbol`, `SymbolKind`. | member, decl |
-| diagnostic | A problem of a load, a parse or a type check, at a target. In code: `Diagnostic`, `DiagKind`. | error, issue |
+| diagnostic | A problem of a load, a parse or a type check. The tools give it at a target. In code: `loader.Diagnostic`, `DiagKind`. | error, issue |
 | entry | One item of the output of a tool. In code: the `Entry` types of `newmodel`. | dto, row |
 
 ## Loads and changes
