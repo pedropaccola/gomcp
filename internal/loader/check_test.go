@@ -6,8 +6,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"golang.org/x/tools/go/packages"
 )
 
 // TestLoadErrors gives the errors of a module. A case for code that is correct
@@ -360,7 +358,68 @@ import _ "embed"
 //go:embed nofile
 var _ string
 `,
-			want: []string{`list a/a.go:5:12: pattern nofile: no matching files found`},
+			want: []string{`list m/a: pattern nofile: no matching files found`},
+		},
+		{
+			name: "one error of go list for a package, its Test files and its XTest package",
+			archive: goMod + `
+-- m/a/internal/i/i.go --
+package i
+-- m/b/b.go --
+package b
+
+import _ "m/a/internal/i"
+-- m/b/b_test.go --
+package b
+
+import _ "m/a/internal/i"
+-- m/b/x_test.go --
+package b_test
+
+import _ "m/a/internal/i"
+`,
+			want: []string{`list m/b: use of internal package m/a/internal/i not allowed`},
+		},
+		{
+			name: "a //line directive does not move an error",
+			archive: goMod + `
+-- m/a/a.go --
+package a
+
+//line a.y:100
+var _ int = "s"
+-- m/b/b.go --
+package b
+
+//line b.y:100
+var _ = )
+`,
+			want: []string{
+				"parse b/b.go:4:11: expected ';', found 'EOF'",
+				"parse b/b.go:4:9: expected operand, found ')'",
+				`type a/a.go:4:13: cannot use "s" (untyped string constant) as int value in variable declaration`,
+			},
+		},
+		{
+			name: "a package gets no error of a package that imports it",
+			archive: goMod + `
+-- m/a/a.go --
+package a
+-- m/a/a_test.go --
+package a
+
+func InTest() {}
+-- m/b/b_test.go --
+package b
+
+import . "m/a"
+
+func InTest() {}
+`,
+			want: []string{
+				"type b/b_test.go:3:8: \"m/a\" imported and not used",
+				"type b/b_test.go:5:6: InTest already declared through dot-import of package a (\"m/a\")",
+			},
 		},
 		{
 			name: "a package that go list does not find",
@@ -446,8 +505,8 @@ var X int = "s"
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			result, root := loadArchive(t, test.archive)
-			if got := errorLines(result.LoadedPkgs, root); !slices.Equal(got, test.want) {
+			pkgs, root := loadArchive(t, test.archive)
+			if got := errorLines(pkgs, root); !slices.Equal(got, test.want) {
 				t.Errorf("errors:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(test.want, "\n"))
 			}
 		})
@@ -458,7 +517,7 @@ var X int = "s"
 // to a generic type and also imports a package that depends on the tested one.
 // The type checker can check neither order.
 func TestLoadLeavesOutTestsThatItCannotCheck(t *testing.T) {
-	result, root := loadArchive(t, `
+	pkgs, root := loadArchive(t, `
 -- m/go.mod --
 module m
 
@@ -492,32 +551,33 @@ var B = a.Box[int]{}
 			"They declare a method on Box, which is a generic type or an alias, and import a package that depends on this package. " +
 			"Remove the import, or move the method to a file that is not a _test.go file.",
 	}
-	if got := errorLines(result.LoadedPkgs, root); !slices.Equal(got, want) {
+	if got := errorLines(pkgs, root); !slices.Equal(got, want) {
 		t.Errorf("errors = %q, want %q", got, want)
 	}
 	wantFiles := []string{
-		"adhoc a/a_test.go: m/a in m",
-		"adhoc a/x_test.go: m/a in m",
 		"checked a/a.go: m/a in m",
 		"checked b/b.go: m/b in m",
+		"unchecked a/a_test.go: m/a in m",
+		"unchecked a/x_test.go: m/a in m",
 	}
-	if got := fileLines(t, result, root); !slices.Equal(got, wantFiles) {
+	if got := fileLines(t, pkgs, root); !slices.Equal(got, wantFiles) {
 		t.Errorf("files = %q, want %q", got, wantFiles)
 	}
 }
 
-// errorLines gives one sorted line for each error of pkgs, with the kind, the
-// position below root, or else the package, and the message.
-func errorLines(pkgs []*packages.Package, root string) []string {
-	kinds := map[packages.ErrorKind]string{packages.ListError: "list", packages.ParseError: "parse", packages.TypeError: "type"}
+// errorLines gives one sorted line for each diagnostic of pkgs, with the kind,
+// the position below root, or else the package, and the message.
+func errorLines(pkgs map[string]*Package, root string) []string {
 	var lines []string
 	for _, pkg := range pkgs {
-		for _, err := range pkg.Errors {
-			place := strings.TrimPrefix(err.Pos, root+string(filepath.Separator))
-			if place == "" {
-				place = pkg.PkgPath
+		for _, diag := range pkg.Diagnostics {
+			lines = append(lines, fmt.Sprintf("%s %s: %s", diag.Kind, pkg.ImportPath, diag.Msg))
+		}
+		for _, file := range pkg.Files {
+			for _, diag := range file.Diagnostics {
+				place := strings.TrimPrefix(file.FileSet.PositionFor(diag.Pos, false).String(), root+string(filepath.Separator))
+				lines = append(lines, fmt.Sprintf("%s %s: %s", diag.Kind, place, diag.Msg))
 			}
-			lines = append(lines, fmt.Sprintf("%s %s: %s", kinds[err.Kind], place, err.Msg))
 		}
 	}
 	slices.Sort(lines)
@@ -526,7 +586,7 @@ func errorLines(pkgs []*packages.Package, root string) []string {
 
 // loadArchive loads the module in the folder "m" of a txtar archive, and gives
 // its folder too. The module path is "m".
-func loadArchive(tb testing.TB, archive string) (Result, string) {
+func loadArchive(tb testing.TB, archive string) (map[string]*Package, string) {
 	tb.Helper()
 	root := filepath.Join(writeArchive(tb, archive), "m")
 	return loadFolder(tb, root, nil), root

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,26 +34,23 @@ func TestLoadExternalGivesTheFilesOfTheBuild(t *testing.T) {
 	}
 
 	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := LoadExternal(cfg, "externaltest/pkg")
+	pkgs, err := LoadExternal(cfg, "externaltest/pkg")
 	if err != nil {
 		t.Fatalf("LoadExternal: %v", err)
 	}
-	if len(result.LoadedPkgs) != 1 {
-		t.Fatalf("LoadedPkgs = %v, want one package", result.LoadedPkgs)
+	pkg := pkgs["externaltest/pkg"]
+	if len(pkgs) != 1 || pkg == nil {
+		t.Fatalf("LoadExternal = %v, want only externaltest/pkg", pkgs)
 	}
-	var got []string
-	for _, absPath := range result.LoadedPkgs[0].GoFiles {
-		name := filepath.Base(absPath)
-		got = append(got, name)
-		file := result.Files[absPath]
-		if file == nil || len(file.Syntax.Decls) == 0 {
-			t.Fatalf("%s has no syntax", name)
+	for name, file := range pkg.Files {
+		if len(file.Syntax.Decls) == 0 {
+			t.Errorf("%s has no syntax", name)
 		}
 		if src := string(file.Source); src != contents[name] {
 			t.Errorf("source of %s = %q, want %q", name, src, contents[name])
 		}
 	}
-	slices.Sort(got)
+	got := slices.Sorted(maps.Keys(pkg.Files))
 	if want := []string{"broken.go", "cgo.go", "plain.go"}; !slices.Equal(got, want) {
 		t.Errorf("files = %v, want %v", got, want)
 	}
@@ -89,11 +87,11 @@ package only
 package testdata
 `,
 			want: []string{
-				"adhoc a/generator.go: m/a in m",
-				"adhoc a/other_system.go: m/a in m",
-				"adhoc only/excluded.go: m/only in m",
-				"adhoc testdata/t.go: m/testdata in m",
 				"checked a/normal.go: m/a in m",
+				"unchecked a/generator.go: m/a in m",
+				"unchecked a/other_system.go: m/a in m",
+				"unchecked only/excluded.go: m/only in m",
+				"unchecked testdata/t.go: m/testdata in m",
 			},
 		},
 		{
@@ -171,13 +169,13 @@ package b
 package c
 `,
 			want: []string{
-				"adhoc a/excluded.go: m/a in m",
-				"adhoc a/turned_off.go: m/a in m",
-				"adhoc c/new_excluded.go: m/c in m",
 				"checked a/changed.go: m/a in m",
 				"checked a/new.go: m/a in m",
 				"checked a/turned_on.go: m/a in m",
 				"checked b/new.go: m/b in m",
+				"unchecked a/excluded.go: m/a in m",
+				"unchecked a/turned_off.go: m/a in m",
+				"unchecked c/new_excluded.go: m/c in m",
 			},
 		},
 		{
@@ -198,11 +196,48 @@ package b
 package c
 `,
 			want: []string{
-				"adhoc empty/c/c.go: m/empty/c in m",
-				"adhoc nested/b/b.go: example.com/nested/b in example.com/nested",
-				"adhoc nested/n.go: example.com/nested in example.com/nested",
 				"checked a.go: m in m",
+				"unchecked empty/c/c.go: m/empty/c in m",
+				"unchecked nested/b/b.go: example.com/nested/b in example.com/nested",
+				"unchecked nested/n.go: example.com/nested in example.com/nested",
 			},
+		},
+		{
+			name: "folders with the same import path",
+			archive: goMod + `
+-- z/z.go --
+package z
+-- nested/go.mod --
+module m
+-- nested/z/z.go --
+package z
+-- nested/only/z.go --
+package only
+-- nested/only/inner/go.mod --
+module m/only
+-- nested/only/inner/a.go --
+package only
+`,
+			want: []string{
+				"checked z/z.go: m/z in m",
+				"unchecked nested/only/z.go: m/only in m",
+			},
+		},
+		{
+			name: "a file in no module",
+			archive: `
+-- go.work --
+go 1.24
+
+use ./m
+-- m/go.mod --
+module m
+
+go 1.24
+-- outside/outside.go --
+package outside
+`,
+			want: nil,
 		},
 		{
 			name: "a root below the module root",
@@ -218,8 +253,8 @@ package b
 `,
 			root: "sub",
 			want: []string{
-				"adhoc b/excluded.go: m/sub/b in m",
 				"checked a/a.go: m/sub/a in m",
+				"unchecked b/excluded.go: m/sub/b in m",
 			},
 		},
 	} {
@@ -229,13 +264,15 @@ package b
 			for _, file := range txtar.Parse([]byte(test.overlay)).Files {
 				overlay[filepath.Join(root, file.Name)] = file.Data
 			}
-			result := loadFolder(t, root, overlay)
-			if got := fileLines(t, result, root); !slices.Equal(got, test.want) {
+			pkgs := loadFolder(t, root, overlay)
+			if got := fileLines(t, pkgs, root); !slices.Equal(got, test.want) {
 				t.Errorf("files:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(test.want, "\n"))
 			}
-			for absPath, content := range overlay {
-				if file := result.Files[absPath]; file != nil && string(file.Source) != string(content) {
-					t.Errorf("source of %s = %q, want the overlay content %q", absPath, file.Source, content)
+			for _, pkg := range pkgs {
+				for _, file := range pkg.Files {
+					if content, ok := overlay[file.AbsPath]; ok && string(file.Source) != string(content) {
+						t.Errorf("source of %s = %q, want the overlay content %q", file.AbsPath, file.Source, content)
+					}
 				}
 			}
 		})
@@ -248,7 +285,7 @@ func TestLoadFollowsRootThatIsSymbolicLink(t *testing.T) {
 	if err := os.Symlink(filepath.Join(dir, "m"), root); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"adhoc b/b.go: m/b in m", "checked a/a.go: m/a in m"}
+	want := []string{"checked a/a.go: m/a in m", "unchecked b/b.go: m/b in m"}
 	if got := fileLines(t, loadFolder(t, root, nil), root); !slices.Equal(got, want) {
 		t.Errorf("files = %q, want %q", got, want)
 	}
@@ -274,30 +311,23 @@ func TestParseWorkspaceStopsWhenContextIsCancelled(t *testing.T) {
 	}
 }
 
-// fileLines gives one sorted line for each file of a load: its path below root,
-// and the import path and the module path of its folder. The line of an adhoc
-// file starts with "adhoc".
-func fileLines(tb testing.TB, result Result, root string) []string {
+// fileLines gives one sorted line for each file of pkgs: its path below root,
+// and the import path and the module path of its package. The start of the line
+// tells whether the file is type-checked.
+func fileLines(tb testing.TB, pkgs map[string]*Package, root string) []string {
 	tb.Helper()
 	var lines []string
-	add := func(kind, absPath, importPath, modulePath string) {
-		relPath, err := filepath.Rel(root, absPath)
-		if err != nil {
-			tb.Fatal(err)
-		}
-		if result.Files[absPath] == nil {
-			tb.Errorf("Files does not have %s", relPath)
-		}
-		lines = append(lines, fmt.Sprintf("%s %s: %s in %s", kind, filepath.ToSlash(relPath), importPath, modulePath))
-	}
-	for _, pkg := range result.LoadedPkgs {
-		for _, absPath := range pkg.GoFiles {
-			add("checked", absPath, pkg.PkgPath, pkg.Module.Path)
-		}
-	}
-	for _, folder := range result.AdhocFolders {
-		for _, absPath := range folder.FilePaths {
-			add("adhoc", absPath, folder.ImportPath, folder.ModulePath)
+	for _, pkg := range pkgs {
+		for _, file := range pkg.Files {
+			relPath, err := filepath.Rel(root, file.AbsPath)
+			if err != nil {
+				tb.Fatal(err)
+			}
+			kind := "checked"
+			if file.TypesInfo == nil {
+				kind = "unchecked"
+			}
+			lines = append(lines, fmt.Sprintf("%s %s: %s in %s", kind, filepath.ToSlash(relPath), pkg.ImportPath, pkg.ModulePath))
 		}
 	}
 	slices.Sort(lines)
@@ -305,13 +335,13 @@ func fileLines(tb testing.TB, result Result, root string) []string {
 }
 
 // loadFolder loads the workspace with the root folder root.
-func loadFolder(tb testing.TB, root string, overlay map[string][]byte) Result {
+func loadFolder(tb testing.TB, root string, overlay map[string][]byte) map[string]*Package {
 	tb.Helper()
-	result, err := Load(Config{Context: context.Background(), RootDir: root, Fset: token.NewFileSet(), Overlay: overlay})
+	pkgs, err := Load(Config{Context: context.Background(), RootDir: root, Fset: token.NewFileSet(), Overlay: overlay})
 	if err != nil {
 		tb.Fatalf("Load: %v", err)
 	}
-	return result
+	return pkgs
 }
 
 // writeArchive writes the files of a txtar archive to a new folder, and gives

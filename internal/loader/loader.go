@@ -1,6 +1,7 @@
 package loader
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,7 +9,9 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"go/types"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -20,15 +23,11 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// AdhocFolder is a folder that has adhoc files. FilePaths has their absolute
-// paths. ImportPath and ModulePath are empty when no go.mod file at or above
-// the folder has a module path.
-type AdhocFolder struct {
-	DirPath    string
-	ImportPath string
-	ModulePath string
-	FilePaths  []string
-}
+const (
+	DiagList  DiagKind = "list" // a problem of a package, from go list or from the loader
+	DiagParse DiagKind = "parse"
+	DiagType  DiagKind = "type"
+)
 
 // Config is the input of Load and LoadExternal. RootDir is the workspace
 // root, and go/packages runs there. The load parses into Fset, and Overlay
@@ -40,33 +39,82 @@ type Config struct {
 	Overlay map[string][]byte
 }
 
+// DiagKind tells which step of a load finds a problem.
+type DiagKind string
+
+// Diagnostic is one problem of a package or of a file.
+type Diagnostic struct {
+	Kind DiagKind
+	Msg  string
+	Pos  token.Pos
+}
+
 // File is one parsed Go file. A file with a syntax error has its partial
 // syntax tree.
 type File struct {
-	Syntax       *ast.File
-	Source       []byte
-	SyntaxErrors scanner.ErrorList
+	AbsPath     string
+	Source      []byte
+	FileSet     *token.FileSet
+	Syntax      *ast.File
+	TypesInfo   *types.Info // nil for a file that is not type-checked
+	Diagnostics []Diagnostic
 }
 
-// Result is the output of Load and LoadExternal. Files has each parsed file,
-// by absolute path.
-// Load gives at most two packages for a folder: the package with its Test
-// files, and the XTest package. All the packages of one Load share one
-// *types.Package for each import path.
-// Each file that Load parses and that is not in LoadedPkgs is an adhoc file.
-// LoadExternal gives no adhoc files.
-type Result struct {
-	LoadedPkgs   []*packages.Package
-	Files        map[string]*File
-	AdhocFolders []AdhocFolder
+// hasSyntaxError reports whether the parser found an error in f.
+func (f *File) hasSyntaxError() bool {
+	return slices.ContainsFunc(f.Diagnostics, func(d Diagnostic) bool { return d.Kind == DiagParse })
+}
+
+// report adds a diagnostic to f, unless f has one with the same position and
+// message. The check of the normal files and the check of the Test files report
+// the same initialization cycle.
+func (f *File) report(kind DiagKind, pos token.Pos, msg string) {
+	isReported := slices.ContainsFunc(f.Diagnostics, func(d Diagnostic) bool { return d.Pos == pos && d.Msg == msg })
+	if !isReported {
+		f.Diagnostics = append(f.Diagnostics, Diagnostic{Kind: kind, Msg: msg, Pos: pos})
+	}
+}
+
+// Package is one folder with Go files: a package of the workspace with all its
+// files, or a dependency with the files of its build. Nothing changes a
+// Package or its files after the load.
+type Package struct {
+	ImportPath  string
+	ModulePath  string           // empty for the standard library
+	DirPath     string           // absolute
+	Files       map[string]*File // by base name
+	Diagnostics []Diagnostic     // the problems of kind DiagList, with no position
+}
+
+// addListErrors adds a diagnostic to pkg for each message of errs that neither
+// pkg nor one of its files has. go list reports a syntax error of a file too,
+// and it reports an error of a package again for the package with its tests.
+func (pkg *Package) addListErrors(errs []packages.Error) {
+	reported := map[string]bool{}
+	for _, file := range pkg.Files {
+		for _, diag := range file.Diagnostics {
+			reported[diag.Msg] = true
+		}
+	}
+	for _, err := range errs {
+		if !reported[err.Msg] {
+			reported[err.Msg] = true
+			pkg.Diagnostics = append(pkg.Diagnostics, Diagnostic{Kind: DiagList, Msg: err.Msg})
+		}
+	}
 }
 
 // Load reads and parses each Go file of the workspace one time, and
 // type-checks the files that the go command selects for a build or a test.
 // It ignores the files that parseWorkspace skips. The content of cfg.Overlay
 // wins over the disk. A package that uses cgo has its original files. Load does
-// not fail for a package with errors: its Errors has them.
-func Load(cfg Config) (Result, error) {
+// not fail for a package with errors: its diagnostics have them.
+//
+// Load gives the packages by import path. It leaves out a folder that is in no
+// module. When folders have the same import path, it gives only one of them,
+// and no diagnostic tells this. All the packages share one *types.Package for
+// each import path.
+func Load(cfg Config) (map[string]*Package, error) {
 	var files map[string]*File
 	var parsing sync.WaitGroup
 	parsing.Go(func() { files = parseWorkspace(cfg) }) // while go list runs
@@ -82,66 +130,93 @@ func Load(cfg Config) (Result, error) {
 	}, "./...")
 	parsing.Wait()
 	if err != nil {
-		return Result{}, fmt.Errorf("load failed: %w", err)
+		return nil, fmt.Errorf("load failed: %w", err)
 	}
-	checked, err := checkPackages(cfg, listed, files)
+	workspacePkgs, err := checkPackages(cfg, listed, files)
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
-	return Result{LoadedPkgs: checked, Files: files, AdhocFolders: adhocFolders(files, checked)}, nil
+	return packagesByImportPath(files, workspacePkgs), nil
 }
 
 // LoadExternal loads the packages at importPaths as syntax: it makes no
-// type information and leaves out their tests. go/packages only lists
-// the packages. LoadExternal parses their GoFiles itself, so a package
+// type information and leaves out their tests. It gives them by import path,
+// without the packages that have no Go files in the build. go/packages only
+// lists the packages. LoadExternal parses their GoFiles itself, so a package
 // that uses cgo has its original files, not the files that cgo makes.
-func LoadExternal(cfg Config, importPaths ...string) (Result, error) {
-	srcPkgs, err := packages.Load(&packages.Config{
+func LoadExternal(cfg Config, importPaths ...string) (map[string]*Package, error) {
+	listed, err := packages.Load(&packages.Config{
 		Mode:    packages.NeedName | packages.NeedFiles | packages.NeedModule,
 		Context: cfg.Context,
 		Dir:     cfg.RootDir,
 		Overlay: cfg.Overlay,
 	}, importPaths...)
 	if err != nil {
-		return Result{}, fmt.Errorf("load failed: %w", err)
+		return nil, fmt.Errorf("load failed: %w", err)
 	}
 
-	files := map[string]*File{}
-	for _, srcPkg := range srcPkgs {
-		if err := parseMissingFiles(cfg, srcPkg, files); err != nil {
-			return Result{}, err
+	external := map[string]*Package{}
+	for _, srcPkg := range listed {
+		if len(srcPkg.GoFiles) == 0 {
+			continue // for example, go list gives such a package for a path that it does not find
 		}
-	}
-	return Result{LoadedPkgs: srcPkgs, Files: files}, nil
-}
-
-// adhocFolders gives the folders of the files that are not in checked.
-func adhocFolders(files map[string]*File, checked []*packages.Package) []AdhocFolder {
-	isChecked := map[string]bool{}
-	for _, pkg := range checked {
-		for _, absPath := range pkg.GoFiles {
-			isChecked[absPath] = true
+		pkg := &Package{ImportPath: srcPkg.PkgPath, ModulePath: modulePathOf(srcPkg), DirPath: srcPkg.Dir, Files: map[string]*File{}}
+		for _, absPath := range srcPkg.GoFiles {
+			if pkg.Files[filepath.Base(absPath)], err = parseFile(cfg, absPath); err != nil {
+				return nil, err
+			}
 		}
+		external[pkg.ImportPath] = pkg
 	}
-	pathsByDir := map[string][]string{}
-	for absPath := range files {
-		if !isChecked[absPath] {
-			dirPath := filepath.Dir(absPath)
-			pathsByDir[dirPath] = append(pathsByDir[dirPath], absPath)
-		}
-	}
-	var folders []AdhocFolder
-	for dirPath, filePaths := range pathsByDir {
-		importPath, modulePath := resolveImportPath(dirPath)
-		folders = append(folders, AdhocFolder{DirPath: dirPath, ImportPath: importPath, ModulePath: modulePath, FilePaths: filePaths})
-	}
-	return folders
+	return external, nil
 }
 
 // isAtOrBelow reports whether absPath is dirPath or is below it.
 func isAtOrBelow(absPath, dirPath string) bool {
 	relPath, err := filepath.Rel(dirPath, absPath)
 	return err == nil && filepath.IsLocal(relPath)
+}
+
+// modulePathOf gives the path of the module of listed, or "".
+func modulePathOf(listed *packages.Package) string {
+	if listed.Module == nil {
+		return ""
+	}
+	return listed.Module.Path
+}
+
+// packagesByImportPath gives one package for each folder of files and of
+// workspacePkgs, by import path. When folders have the same import path, a
+// folder of workspacePkgs wins, then the first folder by path.
+func packagesByImportPath(files map[string]*File, workspacePkgs map[string]*workspacePackage) map[string]*Package {
+	byImportPath, byFolder := map[string]*Package{}, map[string]*Package{}
+	addPackage := func(importPath, modulePath, dirPath string) {
+		pkg := &Package{ImportPath: importPath, ModulePath: modulePath, DirPath: dirPath, Files: map[string]*File{}}
+		byFolder[dirPath] = pkg
+		isInModule := modulePath != ""
+		isFirst := byImportPath[importPath] == nil
+		if isInModule && isFirst {
+			byImportPath[importPath] = pkg
+		}
+	}
+	for importPath, p := range workspacePkgs {
+		addPackage(importPath, modulePathOf(p.listed), p.listed.Dir)
+	}
+	absPaths := slices.SortedFunc(maps.Keys(files), func(a, b string) int {
+		return cmp.Compare(filepath.Dir(a), filepath.Dir(b))
+	})
+	for _, absPath := range absPaths {
+		dirPath := filepath.Dir(absPath)
+		if byFolder[dirPath] == nil {
+			importPath, modulePath := resolveImportPath(dirPath)
+			addPackage(importPath, modulePath, dirPath)
+		}
+		byFolder[dirPath].Files[filepath.Base(absPath)] = files[absPath]
+	}
+	for _, p := range workspacePkgs {
+		byFolder[p.listed.Dir].addListErrors(p.listErrors)
+	}
+	return byImportPath
 }
 
 // parseFile reads and parses the file at absPath, with its comments. The
@@ -155,24 +230,13 @@ func parseFile(cfg Config, absPath string) (*File, error) {
 		}
 	}
 	astFile, err := parser.ParseFile(cfg.Fset, absPath, src, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
+	file := &File{AbsPath: absPath, Source: src, FileSet: cfg.Fset, Syntax: astFile}
 	syntaxErrors, _ := errors.AsType[scanner.ErrorList](err) // the parser gives no other error for a source in memory
-	return &File{Syntax: astFile, Source: src, SyntaxErrors: syntaxErrors}, nil
-}
-
-// parseMissingFiles parses each of the GoFiles of pkg that is not in files,
-// and adds it to files.
-func parseMissingFiles(cfg Config, pkg *packages.Package, files map[string]*File) error {
-	for _, absPath := range pkg.GoFiles {
-		if files[absPath] != nil {
-			continue
-		}
-		file, err := parseFile(cfg, absPath)
-		if err != nil {
-			return err
-		}
-		files[absPath] = file
+	for _, syntaxErr := range syntaxErrors {
+		// A //line directive changes the line of the error, not its offset.
+		file.report(DiagParse, astFile.FileStart+token.Pos(syntaxErr.Pos.Offset), syntaxErr.Msg)
 	}
-	return nil
+	return file, nil
 }
 
 // parseWorkspace parses each Go file below cfg.RootDir, also a file that only

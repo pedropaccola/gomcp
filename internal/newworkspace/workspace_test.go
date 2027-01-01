@@ -12,13 +12,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pedropaccola/gomcp/internal/loader"
 	"github.com/pedropaccola/gomcp/internal/newmodel"
 )
 
 func TestBelongsToLoadedModule(t *testing.T) {
 	w := NewWorkspace("/root")
-	w.internalPkgs["internal/foo"] = &InternalPackage{ImportPath: "internal/foo", modulePath: "internal"}
-	w.externalPkgs["golang.org/x/mod/modfile"] = &ExternalPackage{ImportPath: "golang.org/x/mod/modfile", modulePath: "golang.org/x/mod"}
+	w.internalPkgs["internal/foo"] = &Package{Package: &loader.Package{ModulePath: "internal"}}
+	w.externalPkgs["golang.org/x/mod/modfile"] = &Package{Package: &loader.Package{ModulePath: "golang.org/x/mod"}}
 
 	tests := []struct {
 		importPath string
@@ -115,8 +116,8 @@ func TestFindImplementors(t *testing.T) {
 			"type Any interface{}\n")
 	writeFile(t, filepath.Join(dir, "p", "ignored.go"),
 		"//go:build ignore\n\npackage p\n\n"+
-			"type AdhocReader struct{}\n\n"+
-			"func (a AdhocReader) Read() int { return 4 }\n")
+			"type UncheckedReader struct{}\n\n"+
+			"func (a UncheckedReader) Read() int { return 4 }\n")
 
 	w := NewWorkspace(dir)
 	if _, err := w.Rebuild(context.Background()); err != nil {
@@ -165,8 +166,8 @@ func TestFindImplementors(t *testing.T) {
 			t.Error("the empty interface reported")
 		}
 		// Never type-checked, so it has no object to test.
-		if found["impltest/p/ignored.go:AdhocReader"] {
-			t.Error("adhoc AdhocReader reported")
+		if found["impltest/p/ignored.go:UncheckedReader"] {
+			t.Error("unchecked UncheckedReader reported")
 		}
 	})
 
@@ -206,7 +207,7 @@ func TestFindImplementors(t *testing.T) {
 			{"empty interface", "impltest/p/p.go:Any", ErrInvalidSymbol},
 			{"non-interface type", "impltest/p/p.go:ByValue", ErrInvalidSymbol},
 			{"non-type symbol", "impltest/p/p.go:ByValue.Read", ErrInvalidSymbol},
-			{"adhoc target", "impltest/p/ignored.go:AdhocReader", ErrNotTypeChecked},
+			{"unchecked target", "impltest/p/ignored.go:UncheckedReader", ErrNotTypeChecked},
 			{"non-symbol target", "impltest/p", ErrSymbolNotFound},
 			{"external target", "io/io.go:Reader", ErrPkgNotFound},
 		} {
@@ -248,9 +249,9 @@ func TestFindMethods(t *testing.T) {
 		"package core\n\nfunc (b *Base) OtherFileMethod() string { return \"o\" }\n")
 	writeFile(t, filepath.Join(dir, "core", "ignored.go"),
 		"//go:build ignore\n\npackage core\n\n"+
-			"type AdhocType struct{}\n\n"+
-			"func (a *AdhocType) AdhocOwn() {}\n\n"+
-			"func (b *Base) AdhocMethod() {}\n")
+			"type UncheckedType struct{}\n\n"+
+			"func (a *UncheckedType) UncheckedOwn() {}\n\n"+
+			"func (b *Base) UncheckedMethod() {}\n")
 
 	w := NewWorkspace(dir)
 	if _, err := w.Rebuild(context.Background()); err != nil {
@@ -289,9 +290,9 @@ func TestFindMethods(t *testing.T) {
 		if found["methtest/core/core.go:Other.OtherMethod"] {
 			t.Error("another type's method reported")
 		}
-		// Declared in an adhoc file, so never type-checked and invisible.
-		if found["methtest/core/ignored.go:Base.AdhocMethod"] {
-			t.Error("adhoc-declared method reported")
+		// Its file is not type-checked, so it is invisible.
+		if found["methtest/core/ignored.go:Base.UncheckedMethod"] {
+			t.Error("method of an unchecked file reported")
 		}
 		if len(got) != 4 {
 			t.Errorf("got %d methods, want exactly 4: %+v", len(got), got)
@@ -379,8 +380,8 @@ func TestFindMethods(t *testing.T) {
 		}
 	})
 
-	t.Run("an adhoc target is refused", func(t *testing.T) {
-		_, _, err := w.FindMethods("methtest/core/ignored.go:AdhocType")
+	t.Run("an unchecked target is refused", func(t *testing.T) {
+		_, _, err := w.FindMethods("methtest/core/ignored.go:UncheckedType")
 		if !errors.Is(err, ErrNotTypeChecked) {
 			t.Errorf("err = %v, want ErrNotTypeChecked", err)
 		}
@@ -427,7 +428,7 @@ func TestFindReferences(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "core", "sibling.go"),
 		"package core\n\nfunc OtherFileUser() int { return Target() }\n")
 	writeFile(t, filepath.Join(dir, "core", "ignored.go"),
-		"//go:build ignore\n\npackage core\n\nfunc AdhocUser() int { return Target() }\n")
+		"//go:build ignore\n\npackage core\n\nfunc UncheckedUser() int { return Target() }\n")
 	writeFile(t, filepath.Join(dir, "consumer", "consumer.go"),
 		"package consumer\n\nimport \"reftest/core\"\n\nfunc CrossPkgUser() int { return core.Target() }\n")
 
@@ -458,8 +459,8 @@ func TestFindReferences(t *testing.T) {
 			t.Error("Unrelated reported as a reference")
 		}
 		// Never type-checked, so its reference is invisible.
-		if found["reftest/core/ignored.go:AdhocUser"] {
-			t.Error("adhoc AdhocUser reported as a reference, want skipped")
+		if found["reftest/core/ignored.go:UncheckedUser"] {
+			t.Error("unchecked UncheckedUser reported as a reference, want skipped")
 		}
 		if len(got) != 3 {
 			t.Errorf("got %d references, want exactly 3: %+v", len(got), got)
@@ -488,8 +489,8 @@ func TestFindReferences(t *testing.T) {
 		}
 	})
 
-	t.Run("an adhoc target is refused", func(t *testing.T) {
-		_, err := w.FindReferences("reftest/core/ignored.go:AdhocUser")
+	t.Run("an unchecked target is refused", func(t *testing.T) {
+		_, err := w.FindReferences("reftest/core/ignored.go:UncheckedUser")
 		if !errors.Is(err, ErrNotTypeChecked) {
 			t.Errorf("err = %v, want ErrNotTypeChecked", err)
 		}
@@ -561,8 +562,11 @@ func TestFindReferencesOfAPackageWithTests(t *testing.T) {
 	}
 
 	// A field has no target of its own.
-	box := w.internalPkgs["reftest/core"].Loaded.Prod.Types.Scope().Lookup("Box")
-	field := box.Type().Underlying().(*types.Struct).Field(0)
+	box, err := w.resolveSymbol(Target{ImportPath: "reftest/core", FileName: "core.go", SymbolName: "Box"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	field := box.TypesObject().Type().Underlying().(*types.Struct).Field(0)
 	consumer, err := w.internalPkgs["reftest/consumer"].FileAt("consumer.go")
 	if err != nil {
 		t.Fatal(err)
@@ -580,20 +584,12 @@ func TestFindReferencesOfAPackageWithTests(t *testing.T) {
 
 func TestFindSymbolsMatching(t *testing.T) {
 	w := NewWorkspace("/root")
-	prodFile := parseCheckedGoFile(t, "/root/internal/foo/a.go", "package foo\n\n// Alpha does alpha things.\nfunc Alpha() { alphaCall() }\n\nfunc Beta() {}\n")
-	adhocFile := parseGoFile(t, "/root/internal/foo/ignored.go", "//go:build ignore\n\npackage foo\n\nfunc Gamma() { alphaCall() }\n")
-	w.internalPkgs["internal/foo"] = &InternalPackage{
-		ImportPath:  "internal/foo",
-		DirPath:     "/root/internal/foo",
-		Loaded:      &LoadedPackages{Prod: &PackageVariant{Files: map[string]*Syntax{prodFile.Name: prodFile}}},
-		ParsedAdhoc: map[string]*Syntax{adhocFile.Name: adhocFile},
-	}
+	checkedFile := parseCheckedGoFile(t, "/root/internal/foo/a.go", "package foo\n\n// Alpha does alpha things.\nfunc Alpha() { alphaCall() }\n\nfunc Beta() {}\n")
+	uncheckedFile := parseGoFile(t, "/root/internal/foo/ignored.go", "//go:build ignore\n\npackage foo\n\nfunc Gamma() { alphaCall() }\n")
+	w.internalPkgs["internal/foo"] = newTestPackage("internal/foo", checkedFile, uncheckedFile)
 	// Declares its own Alpha: any hit from here means externals were searched.
 	extFile := parseGoFile(t, "/root/ext/ext.go", "package ext\n\nfunc Alpha() {}\n")
-	w.externalPkgs["example.com/ext"] = &ExternalPackage{
-		ImportPath: "example.com/ext",
-		Files:      map[string]*Syntax{extFile.Name: extFile},
-	}
+	w.externalPkgs["example.com/ext"] = newTestPackage("example.com/ext", extFile)
 
 	targetsOf := func(t *testing.T, pattern string) map[string]newmodel.SymbolEntryShort {
 		t.Helper()
@@ -611,24 +607,24 @@ func TestFindSymbolsMatching(t *testing.T) {
 		return byTarget
 	}
 
-	t.Run("matches bodies across compiled and adhoc files", func(t *testing.T) {
+	t.Run("matches bodies in checked and unchecked files", func(t *testing.T) {
 		got := targetsOf(t, "alphaCall")
 		if len(got) != 2 {
 			t.Fatalf("got %d matches, want 2: %+v", len(got), got)
 		}
-		compiled, ok := got["internal/foo/a.go:Alpha"]
+		checked, ok := got["internal/foo/a.go:Alpha"]
 		if !ok {
-			t.Fatal("compiled match missing")
+			t.Fatal("checked match missing")
 		}
-		if !compiled.TypeChecked {
-			t.Errorf("compiled TypeChecked = %v, want true", compiled.TypeChecked)
+		if !checked.TypeChecked {
+			t.Errorf("checked TypeChecked = %v, want true", checked.TypeChecked)
 		}
-		adhoc, ok := got["internal/foo/ignored.go:Gamma"]
+		unchecked, ok := got["internal/foo/ignored.go:Gamma"]
 		if !ok {
-			t.Fatal("adhoc match missing")
+			t.Fatal("unchecked match missing")
 		}
-		if adhoc.TypeChecked {
-			t.Errorf("adhoc TypeChecked = %v, want false", adhoc.TypeChecked)
+		if unchecked.TypeChecked {
+			t.Errorf("unchecked TypeChecked = %v, want false", unchecked.TypeChecked)
 		}
 	})
 
@@ -677,8 +673,8 @@ func TestFindSymbolsMatching(t *testing.T) {
 
 func TestResolvePackageLookup(t *testing.T) {
 	w := NewWorkspace("/root")
-	internalPkg := &InternalPackage{ImportPath: "internal/foo", DirPath: "/root/internal/foo", Loaded: &LoadedPackages{Prod: &PackageVariant{}}}
-	externalPkg := &ExternalPackage{ImportPath: "fmt"}
+	internalPkg := newTestPackage("internal/foo")
+	externalPkg := newTestPackage("fmt")
 	w.internalPkgs["internal/foo"] = internalPkg
 	w.externalPkgs["fmt"] = externalPkg
 
@@ -686,7 +682,7 @@ func TestResolvePackageLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseTarget: %v", err)
 	}
-	if pkg, err := w.resolvePackage(tgt, true); err != nil || pkg != Package(internalPkg) {
+	if pkg, err := w.resolvePackage(tgt, true); err != nil || pkg != internalPkg {
 		t.Errorf("resolvePackage(internal/foo) = %v, %v", pkg, err)
 	}
 
@@ -694,7 +690,7 @@ func TestResolvePackageLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseTarget: %v", err)
 	}
-	if pkg, err := w.resolvePackage(tgt, true); err != nil || pkg != Package(externalPkg) {
+	if pkg, err := w.resolvePackage(tgt, true); err != nil || pkg != externalPkg {
 		t.Errorf("resolvePackage(fmt) = %v, %v (want internalPkgs-miss falling back to externalPkgs)", pkg, err)
 	}
 	if _, err := w.resolvePackage(tgt, false); !errors.Is(err, ErrPkgNotFound) {
@@ -722,14 +718,14 @@ func TestWorkspaceDiagnostics(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "go.mod"), "module diagtest\n\ngo 1.23\n")
 	writeFile(t, filepath.Join(dir, "broken", "broken.go"),
 		"package broken\n\n"+
-			"func InBody() {\n\tvar x int = \"nope\"\n\t_ = x\n}\n\n"+
+			"func InBody() {\n//line other.y:1\n\tvar x int = \"nope\"\n\t_ = x\n}\n\n"+
 			"var AtPackageScope int = \"nope\"\n\n"+
 			"const (\n\tGood = 1\n\tBad  int = \"nope\"\n)\n\n"+
 			"func Untouched() {}\n")
 	writeFile(t, filepath.Join(dir, "badimport", "badimport.go"),
 		"package badimport\n\nimport \"diagtest/nosuchpkg\"\n\nvar _ = nosuchpkg.X\n")
-	// A malformed build line is one of the few problems go/packages
-	// reports with no position at all, so it can only land on its package.
+	// go list reports a malformed build line, and the loader gives each
+	// problem of go list to its package, with no position.
 	writeFile(t, filepath.Join(dir, "badconstraint", "badconstraint.go"),
 		"//go:build ???\n\npackage badconstraint\n")
 	writeFile(t, filepath.Join(dir, "clean", "clean.go"), "package clean\n\nfunc Fine() {}\n")
@@ -793,7 +789,7 @@ func TestWorkspaceDiagnostics(t *testing.T) {
 		}
 	})
 
-	t.Run("an adhoc parse error is reported", func(t *testing.T) {
+	t.Run("a parse error of an unchecked file is reported", func(t *testing.T) {
 		var found bool
 		for target, entries := range byTarget {
 			if !strings.HasPrefix(target, "diagtest/clean/ignored.go") {
@@ -805,7 +801,7 @@ func TestWorkspaceDiagnostics(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Errorf("adhoc parse error not reported; have %v", slices.Sorted(maps.Keys(byTarget)))
+			t.Errorf("parse error of an unchecked file not reported; have %v", slices.Sorted(maps.Keys(byTarget)))
 		}
 	})
 
@@ -861,7 +857,7 @@ func TestWorkspaceRebuild(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		file.Syntax.Source = []byte("package keep\n\nfunc Keep() string { return \"edited\" }\n")
+		file.Source = []byte("package keep\n\nfunc Keep() string { return \"edited\" }\n")
 		w.vfs.MarkDirty(keepPath, file.Target)
 
 		discarded, err := w.Rebuild(context.Background())
@@ -889,8 +885,8 @@ func TestWorkspaceRebuild(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w.vfs.MarkDirty(keep.Syntax.AbsPath, keep.Target)
-		w.vfs.DeleteFile(gone.Syntax.AbsPath, gone.Target)
+		w.vfs.MarkDirty(keep.AbsPath, keep.Target)
+		w.vfs.DeleteFile(gone.AbsPath, gone.Target)
 
 		discarded, err := w.Rebuild(context.Background())
 		if err != nil {
@@ -964,8 +960,8 @@ func TestWorkspaceRebuildAndLazyExternalLoad(t *testing.T) {
 
 	t.Run("lazily loads an unseen dependency", func(t *testing.T) {
 		got := w.ResolveFiles(ctx, []string{"fmt"})
-		if len(got) == 0 || got[0].Error != "" {
-			t.Fatalf("ResolveFiles(fmt) = %+v, want the files of fmt", got)
+		if len(got) == 0 || got[0].Error != "" || got[0].FileAccess != "read" {
+			t.Fatalf("ResolveFiles(fmt) = %+v, want the files of fmt, with read access", got)
 		}
 		if _, ok := w.externalPkgs["fmt"]; !ok {
 			t.Error("fmt was not cached into externalPkgs after lazy load")
@@ -973,10 +969,8 @@ func TestWorkspaceRebuildAndLazyExternalLoad(t *testing.T) {
 	})
 
 	t.Run("an unresolvable path is never installed", func(t *testing.T) {
-		// go/packages reports an unresolvable import path as an ordinary
-		// package carrying only an error, so without buildExternalPackages'
-		// own filter this would install an empty ExternalPackage and then
-		// resolve against it successfully, forever.
+		// go list gives a package with an error and no files for this path.
+		// When the loader keeps it, each later call finds an empty package.
 		const bogus = "example.com/definitely/not/real"
 		got := w.ResolveFiles(ctx, []string{bogus})
 		if len(got) != 1 || got[0].Error == "" {
@@ -1022,12 +1016,8 @@ func TestWorkspaceRebuildLeavesStateOnError(t *testing.T) {
 func TestWorkspaceResolveFile(t *testing.T) {
 	ctx := context.Background()
 	w := NewWorkspace("/root")
-	fn := parseCheckedGoFile(t, "/root/internal/foo/bar.go", "//go:build linux\n\n// Package foo does X.\npackage foo\n")
-	w.internalPkgs["internal/foo"] = &InternalPackage{
-		ImportPath: "internal/foo",
-		DirPath:    "/root/internal/foo",
-		Loaded:     &LoadedPackages{Prod: &PackageVariant{Files: map[string]*Syntax{fn.Name: fn}}},
-	}
+	file := parseCheckedGoFile(t, "/root/internal/foo/bar.go", "//go:build linux\n\n// Package foo does X.\npackage foo\n")
+	w.internalPkgs["internal/foo"] = newTestPackage("internal/foo", file)
 
 	t.Run("resolves file details", func(t *testing.T) {
 		got := w.ResolveFiles(ctx, []string{"internal/foo/bar.go"})
@@ -1066,8 +1056,8 @@ func TestWorkspaceResolveFile(t *testing.T) {
 
 func TestWorkspaceResolvePackages(t *testing.T) {
 	w := NewWorkspace("/root")
-	w.internalPkgs["internal/foo"] = &InternalPackage{ImportPath: "internal/foo", DirPath: "/root/internal/foo", Loaded: &LoadedPackages{Prod: &PackageVariant{}}}
-	w.externalPkgs["fmt"] = &ExternalPackage{ImportPath: "fmt"}
+	w.internalPkgs["internal/foo"] = newTestPackage("internal/foo")
+	w.externalPkgs["fmt"] = newTestPackage("fmt")
 
 	got := w.ResolvePackages()
 	if len(got) != 1 || got[0].Target != "internal/foo" {
@@ -1080,10 +1070,7 @@ func TestWorkspaceResolveSymbols(t *testing.T) {
 	w := NewWorkspace("/root")
 	fileA := parseGoFile(t, "/root/internal/foo/a.go", "package foo\n\nfunc A() {}\n\nfunc B() {}\n")
 	fileC := parseGoFile(t, "/root/internal/foo/c.go", "package foo\n\nfunc C() {}\n")
-	w.internalPkgs["internal/foo"] = &InternalPackage{
-		ImportPath: "internal/foo",
-		Loaded:     &LoadedPackages{Prod: &PackageVariant{Files: map[string]*Syntax{fileA.Name: fileA, fileC.Name: fileC}}},
-	}
+	w.internalPkgs["internal/foo"] = newTestPackage("internal/foo", fileA, fileC)
 
 	t.Run("package scope expands every symbol in every file", func(t *testing.T) {
 		got := w.ResolveSymbols(ctx, []string{"internal/foo"})

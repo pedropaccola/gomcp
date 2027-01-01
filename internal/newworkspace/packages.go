@@ -2,12 +2,12 @@ package newworkspace
 
 import (
 	"errors"
-	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
-	"path/filepath"
 	"strings"
+
+	"github.com/pedropaccola/gomcp/internal/loader"
 )
 
 var (
@@ -15,93 +15,25 @@ var (
 	ErrSymbolNotFound = errors.New("symbol not found")
 )
 
-// ExternalPackage represent an external dependency of the workspace.
-// Read-only, can't be mutated.
-type ExternalPackage struct {
-	PkgName    string // foo
-	ImportPath string // github.com/foo
-	modulePath string // github.com/foo, or the module containing it
-
-	Files map[string]*Syntax // keyed by basename
-}
-
-func (ep *ExternalPackage) AllFiles() []File {
-	files := make([]File, 0, len(ep.Files))
-	for _, fileSyntax := range ep.Files {
-		files = append(files, File{
-			Syntax: fileSyntax,
-			Access: AccessRead,
-			Target: Target{
-				ImportPath: ep.ImportPath,
-				FileName:   fileSyntax.Name,
-			},
-		})
-	}
-	return files
-}
-
-func (ep *ExternalPackage) AllSymbols() []Symbol {
-	var symbols []Symbol
-	for _, file := range ep.AllFiles() {
-		symbols = append(symbols, file.AllSymbols()...)
-	}
-	return symbols
-}
-
-func (ep *ExternalPackage) FileAt(fileName string) (File, error) {
-	fileSyntax, ok := ep.Files[fileName]
-	if !ok {
-		return File{}, ErrFileNotFound
-	}
-	return File{
-		Syntax: fileSyntax,
-		Access: AccessRead,
-		Target: Target{ImportPath: ep.ImportPath, FileName: fileSyntax.Name},
-	}, nil
-}
-
-func (ep *ExternalPackage) ModulePath() string { return ep.modulePath }
-
-func (ep *ExternalPackage) Target() Target {
-	return Target{ImportPath: ep.ImportPath}
-}
-
-// File pairs a file's parsed Syntax with metadata resolved by its
-// parent package.
+// File is a file of a Package, with its access and its target.
 type File struct {
-	Syntax *Syntax
+	*loader.File
 	Access FileAccess
 	Target Target
 }
 
 func (f *File) AllSymbols() []Symbol {
 	var symbols []Symbol
-	for _, decl := range f.Syntax.Ast.Decls {
+	for _, decl := range f.Syntax.Decls {
 		symbols = append(symbols, NewSymbols(*f, decl)...)
 	}
 	return symbols
 }
 
-// Diagnostics returns f's own diagnostics, each targeted at the symbol
-// whose declaration contains it, or at f when it falls outside them
-// all. Scoping by specOrDecl means a grouped const member is matched on
-// its own spec's span, never on a sibling's.
-func (f *File) Diagnostics() []Diagnostic {
-	var diags []Diagnostic
-	for _, diag := range f.Syntax.Diagnostics {
-		target := f.Target
-		if sym, err := f.symbolAtLine(diag.Line); err == nil {
-			target = sym.Target
-		}
-		diags = append(diags, Diagnostic{Target: target, Kind: diag.Kind, Msg: diag.Msg})
-	}
-	return diags
-}
-
 func (f *File) Directives() []string {
 	var directives []string
-	for _, commentGroup := range f.Syntax.Ast.Comments {
-		if commentGroup.Pos() >= f.Syntax.Ast.Package {
+	for _, commentGroup := range f.Syntax.Comments {
+		if commentGroup.Pos() >= f.Syntax.Package {
 			break // Only file-level directives, before the package clause
 		}
 		for _, comment := range commentGroup.List {
@@ -115,17 +47,10 @@ func (f *File) Directives() []string {
 }
 
 func (f *File) Doc() string {
-	if f.Syntax.Ast.Doc == nil {
-		return ""
-	}
-	return f.Syntax.Ast.Doc.Text()
+	return f.Syntax.Doc.Text()
 }
 
-func (f *File) IsGenerated() bool { return f.Syntax.isGenerated() }
-
-func (f *File) IsTypeChecked() bool { return f.Syntax.TypesInfo != nil }
-
-func (f *File) Source() []byte { return f.Syntax.Source }
+func (f *File) IsTypeChecked() bool { return f.TypesInfo != nil }
 
 // SymbolAt returns the symbol declared as recv.name within f, or
 // ErrSymbolNotFound.
@@ -138,19 +63,20 @@ func (f *File) SymbolAt(recv, name string) (Symbol, error) {
 	return Symbol{}, ErrSymbolNotFound
 }
 
-// symbolAtLine returns the symbol whose declaration spans line, or
-// ErrSymbolNotFound when the line falls outside every declaration — an
-// import block, the package clause, or a floating comment.
-func (f *File) symbolAtLine(line int) (Symbol, error) {
+// targetAt gives the target of the symbol whose declaration has the line of
+// pos, or the target of f when no declaration has it. A symbol of a grouped
+// declaration has only the lines of its own spec.
+func (f *File) targetAt(pos token.Pos) Target {
+	// A //line directive must not change the line.
+	line := func(pos token.Pos) int { return f.FileSet.PositionFor(pos, false).Line }
 	for _, sym := range f.AllSymbols() {
 		node := sym.specOrDecl()
-		start := f.Syntax.FileSet.Position(node.Pos()).Line
-		end := f.Syntax.FileSet.Position(node.End()).Line
-		if line >= start && line <= end {
-			return sym, nil
+		hasLineOfPos := line(node.Pos()) <= line(pos) && line(pos) <= line(node.End())
+		if hasLineOfPos {
+			return sym.Target
 		}
 	}
-	return Symbol{}, ErrSymbolNotFound
+	return f.Target
 }
 
 // FileAccess determines which operations the Client is able to perform
@@ -170,108 +96,41 @@ func (fa FileAccess) String() string {
 	return names[fa]
 }
 
-// InternalPackage is one directory's full internal representation: its
-// own address, its loaded content (nil for an adhoc-only directory),
-// and every file go/packages never loaded parsed independently.
-type InternalPackage struct {
-	ImportPath string
-	modulePath string
-	DirPath    string
-
-	Loaded      *LoadedPackages
-	ParsedAdhoc map[string]*Syntax // keyed by basename
+// Package is an internal package or an external package.
+type Package struct {
+	*loader.Package
+	IsExternal bool
 }
 
-// AllDiagnostics returns every diagnostic recorded for ip: its own
-// position-less package problems, then each file's.
-func (ip *InternalPackage) AllDiagnostics() []Diagnostic {
-	var diags []Diagnostic
-	for _, variant := range ip.Loaded.collectVariants() {
-		for _, diag := range variant.Diagnostics {
-			diags = append(diags, Diagnostic{Target: ip.Target(), Kind: diag.Kind, Msg: diag.Msg})
-		}
-	}
-	for _, file := range ip.AllFiles() {
-		diags = append(diags, file.Diagnostics()...)
-	}
-	return diags
-}
-
-func (ip *InternalPackage) AllFiles() []File {
-	var files []File
-	for _, variant := range ip.Loaded.collectVariants() {
-		for _, fileSyntax := range variant.Files {
-			access := AccessWrite
-			if fileSyntax.isGenerated() {
-				access = AccessRead
-			}
-			files = append(files, File{
-				Syntax: fileSyntax,
-				Access: access,
-				Target: Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
-			})
-		}
-	}
-	for _, fileSyntax := range ip.ParsedAdhoc {
-		access := AccessWrite
-		if fileSyntax.isGenerated() {
-			access = AccessRead
-		}
-		files = append(files, File{
-			Syntax: fileSyntax,
-			Access: access,
-			Target: Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
-		})
+func (p *Package) AllFiles() []File {
+	files := make([]File, 0, len(p.Files))
+	for fileName, file := range p.Files {
+		files = append(files, p.newFile(fileName, file))
 	}
 	return files
 }
 
-func (ip *InternalPackage) AllSymbols() []Symbol {
+func (p *Package) AllSymbols() []Symbol {
 	var symbols []Symbol
-	for _, file := range ip.AllFiles() {
+	for _, file := range p.AllFiles() {
 		symbols = append(symbols, file.AllSymbols()...)
 	}
 	return symbols
 }
 
-// FileAt returns the file named fileName, searching Loaded's variants
-// then ParsedAdhoc in turn, or ErrFileNotFound.
-func (ip *InternalPackage) FileAt(fileName string) (File, error) {
-	for _, variant := range ip.Loaded.collectVariants() {
-		fileSyntax, ok := variant.Files[fileName]
-		if !ok {
-			continue
-		}
-		access := AccessWrite
-		if fileSyntax.isGenerated() {
-			access = AccessRead
-		}
-		return File{
-			Syntax: fileSyntax,
-			Access: access,
-			Target: Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
-		}, nil
+// FileAt returns the file named fileName, or ErrFileNotFound.
+func (p *Package) FileAt(fileName string) (File, error) {
+	file, ok := p.Files[fileName]
+	if !ok {
+		return File{}, ErrFileNotFound
 	}
-	if fileSyntax, ok := ip.ParsedAdhoc[fileName]; ok {
-		access := AccessWrite
-		if fileSyntax.isGenerated() {
-			access = AccessRead
-		}
-		return File{
-			Syntax: fileSyntax,
-			Access: access,
-			Target: Target{ImportPath: ip.ImportPath, FileName: fileSyntax.Name},
-		}, nil
-	}
-	return File{}, ErrFileNotFound
+	return p.newFile(fileName, file), nil
 }
-
-func (ip *InternalPackage) ModulePath() string { return ip.modulePath }
 
 // SymbolAtTypesObject returns the symbol declaring obj, matching on
 // object identity rather than on any name, or ErrSymbolNotFound.
-func (ip *InternalPackage) SymbolAtTypesObject(obj types.Object) (Symbol, error) {
-	for _, sym := range ip.AllSymbols() {
+func (p *Package) SymbolAtTypesObject(obj types.Object) (Symbol, error) {
+	for _, sym := range p.AllSymbols() {
 		if sym.TypesObject() == obj {
 			return sym, nil
 		}
@@ -279,46 +138,16 @@ func (ip *InternalPackage) SymbolAtTypesObject(obj types.Object) (Symbol, error)
 	return Symbol{}, ErrSymbolNotFound
 }
 
-func (ip *InternalPackage) Target() Target { return Target{ImportPath: ip.ImportPath} }
+func (p *Package) Target() Target { return Target{ImportPath: p.ImportPath} }
 
-// LoadedPackages pairs a directory's Prod and XTest variants. Set
-// together, never independently, since XTest's own TypesInfo holds live
-// references directly into Prod's *types.Package.
-type LoadedPackages struct {
-	Prod  *PackageVariant
-	XTest *PackageVariant
-}
-
-func (lp *LoadedPackages) collectVariants() []*PackageVariant {
-	var variants []*PackageVariant
-	if lp.Prod != nil {
-		variants = append(variants, lp.Prod)
+// newFile gives the File for file. The tools cannot write an external or a
+// generated file.
+func (p *Package) newFile(fileName string, file *loader.File) File {
+	access := AccessWrite
+	if p.IsExternal || ast.IsGenerated(file.Syntax) {
+		access = AccessRead
 	}
-	if lp.XTest != nil {
-		variants = append(variants, lp.XTest)
-	}
-	return variants
-}
-
-// Package is the shared surface for whoever must treat an internal
-// package and a dependency alike. Today only reading capabilities that
-// does not require type identity.
-type Package interface {
-	AllFiles() []File
-	AllSymbols() []Symbol
-	FileAt(fileName string) (File, error)
-	Target() Target
-	ModulePath() string
-}
-
-// PackageVariant is one type-checked package of a folder: the package with
-// its Test files (Prod), or the XTest package (XTest). It has no import path
-// of its own.
-type PackageVariant struct {
-	Files       map[string]*Syntax // keyed by basename
-	Types       *types.Package
-	TypesInfo   *types.Info
-	Diagnostics []PackageDiagnostic
+	return File{File: file, Access: access, Target: Target{ImportPath: p.ImportPath, FileName: fileName}}
 }
 
 // Symbol is one top-level declaration within a File. Ident is the
@@ -326,16 +155,12 @@ type PackageVariant struct {
 // ValueSpec declares several, and only the constructor knows which one
 // this Symbol addresses.
 type Symbol struct {
-	FileSet    *token.FileSet
-	FileSource []byte
-	Decl       ast.Decl
-	Spec       ast.Spec
-	Ident      *ast.Ident
-	doc        *ast.CommentGroup
-	TypesInfo  *types.Info // nil when this symbol's file was never type-checked
-
+	File   File
+	Decl   ast.Decl
+	Spec   ast.Spec
+	Ident  *ast.Ident
+	doc    *ast.CommentGroup
 	Kind   SymbolKind
-	Access FileAccess
 	Target Target
 }
 
@@ -372,7 +197,7 @@ func (s *Symbol) Doc() string {
 // obj is a declared object. A use of a method or a field of an
 // instantiated generic type is a reference to the declared one.
 func (s *Symbol) IsReferenceOf(obj types.Object) bool {
-	if s.TypesInfo == nil {
+	if !s.File.IsTypeChecked() {
 		return false
 	}
 	found := false
@@ -381,7 +206,7 @@ func (s *Symbol) IsReferenceOf(obj types.Object) bool {
 			return false
 		}
 		ident, ok := n.(*ast.Ident)
-		isReference := ok && originOf(s.TypesInfo.Uses[ident]) == obj
+		isReference := ok && originOf(s.File.TypesInfo.Uses[ident]) == obj
 		if isReference {
 			found = true
 		}
@@ -389,9 +214,6 @@ func (s *Symbol) IsReferenceOf(obj types.Object) bool {
 	})
 	return found
 }
-
-// IsTypeChecked reports whether s resolves to a go/types object.
-func (s *Symbol) IsTypeChecked() bool { return s.TypesInfo != nil }
 
 // Signature slices Symbol's own declaration header straight out of
 // FileSource: the func/method header up to its body's opening brace, or
@@ -457,23 +279,24 @@ func (s *Symbol) Source() string {
 	return s.sourceBetween(start, end)
 }
 
-// TypesObject returns the types.Object s declares, or nil when s is not
-// type-checked.
+// TypesObject returns the types.Object s declares, or nil when the file of
+// s is not type-checked.
 func (s *Symbol) TypesObject() types.Object {
-	if s.TypesInfo == nil || s.Ident == nil {
+	if !s.File.IsTypeChecked() {
 		return nil
 	}
-	return s.TypesInfo.Defs[s.Ident]
+	return s.File.TypesInfo.Defs[s.Ident]
 }
 
-// sourceBetween returns FileSource between start and end, trimmed of
-// trailing whitespace, or "" when the range falls outside it.
+// sourceBetween returns the source of the file between start and end, trimmed
+// of trailing whitespace, or "" when the range falls outside it.
 func (s *Symbol) sourceBetween(start, end token.Pos) string {
-	startOff, endOff := s.FileSet.Position(start).Offset, s.FileSet.Position(end).Offset
-	if startOff < 0 || endOff > len(s.FileSource) || startOff > endOff {
+	startOff, endOff := s.File.FileSet.Position(start).Offset, s.File.FileSet.Position(end).Offset
+	isRangeOfFile := 0 <= startOff && startOff <= endOff && endOff <= len(s.File.Source)
+	if !isRangeOfFile {
 		return ""
 	}
-	return strings.TrimRight(string(s.FileSource[startOff:endOff]), " \t\n")
+	return strings.TrimRight(string(s.File.Source[startOff:endOff]), " \t\n")
 }
 
 // specOrDecl returns the narrowest node Symbol occupies: its spec when
@@ -510,55 +333,15 @@ func (sk SymbolKind) String() string {
 	return names[sk]
 }
 
-// Syntax is the parsed content of one source file. The file belongs to
-// a type-checked PackageVariant, to an ExternalPackage, which has syntax
-// only, or to no build. In the last case it is an adhoc file.
-type Syntax struct {
-	Name    string // bar.go
-	AbsPath string // /abs/path/to/foo/bar.go
-
-	FileSet     *token.FileSet
-	Ast         *ast.File
-	TypesInfo   *types.Info // nil when this file was never type-checked
-	BuildTags   []string    // Extracted build directives (e.g. "//go:build ignore")
-	Source      []byte
-	Diagnostics []FileDiagnostic // This file's own parse and type errors
-}
-
-func (fn *Syntax) isGenerated() bool { return ast.IsGenerated(fn.Ast) }
-
-// NewInternalPackage builds an InternalPackage from prod/xtest/adhoc,
-// erroring only if none of them are present.
-func NewInternalPackage(importPath, modulePath, dirPath string, prod, xtest *PackageVariant, adhoc map[string]*Syntax) (*InternalPackage, error) {
-	if prod == nil && xtest == nil && len(adhoc) == 0 {
-		return nil, fmt.Errorf("internal package needs at least one of prod, xtest, or adhoc")
-	}
-	if modulePath == "" {
-		return nil, fmt.Errorf("internal package %q has no module path", importPath)
-	}
-	return &InternalPackage{
-		ImportPath:  importPath,
-		modulePath:  modulePath,
-		DirPath:     dirPath,
-		Loaded:      &LoadedPackages{Prod: prod, XTest: xtest},
-		ParsedAdhoc: adhoc,
-	}, nil
-}
-
-// NewSymbol builds a Symbol declared by ident within file, extracting
-// Access, FileSet, FileSource, TypesInfo, and the package/file portion
-// of Target from it.
+// NewSymbol builds the Symbol that ident declares in file.
 func NewSymbol(file File, decl ast.Decl, spec ast.Spec, kind SymbolKind, recv string, ident *ast.Ident) Symbol {
 	return Symbol{
-		Access:     file.Access,
-		FileSet:    file.Syntax.FileSet,
-		FileSource: file.Syntax.Source,
-		TypesInfo:  file.Syntax.TypesInfo,
-		Decl:       decl,
-		Spec:       spec,
-		Ident:      ident,
-		Kind:       kind,
-		doc:        declDoc(decl, spec),
+		File:  file,
+		Decl:  decl,
+		Spec:  spec,
+		Ident: ident,
+		Kind:  kind,
+		doc:   declDoc(decl, spec),
 		Target: Target{
 			ImportPath: file.Target.ImportPath,
 			FileName:   file.Target.FileName,
@@ -592,19 +375,6 @@ func NewSymbols(file File, decl ast.Decl) []Symbol {
 		return symbols
 	}
 	return nil
-}
-
-// NewSyntax builds a Syntax for absPath from astFile and src.
-func NewSyntax(absPath string, astFile *ast.File, fset *token.FileSet, src []byte, typesInfo *types.Info, diags []FileDiagnostic) *Syntax {
-	return &Syntax{
-		Name:        filepath.Base(absPath),
-		AbsPath:     absPath,
-		FileSet:     fset,
-		Ast:         astFile,
-		TypesInfo:   typesInfo,
-		Source:      src,
-		Diagnostics: diags,
-	}
 }
 
 // declDoc resolves a declaration's doc comment: the spec's own, for a

@@ -59,7 +59,7 @@ func (c *workspaceCheck) checkNormalFiles(p *workspacePackage) (*types.Package, 
 	case p.isCheckingNormalFiles():
 		return nil, errors.New("import cycle")
 	case p.hasTypes():
-		return p.listed.Types, nil
+		return p.types, nil
 	}
 	c.startCheck(p)
 
@@ -76,16 +76,14 @@ func (c *workspaceCheck) checkNormalFiles(p *workspacePackage) (*types.Package, 
 		p.checkFiles(slices.Concat(normal, tests))
 	default:
 		p.testCheck = leaveOutTestsAndXTests
-		p.listed.GoFiles = slices.DeleteFunc(p.listed.GoFiles, isTestOrXTestFile) // they become adhoc files
-		p.listed.Errors = append(p.listed.Errors, packages.Error{
+		p.listErrors = append(p.listErrors, packages.Error{
 			Msg: fmt.Sprintf("the loader does not type-check the _test.go files of this package. "+
 				"They declare a method on %s, which is a generic type or an alias, and import a package that depends on this package. "+
 				"Remove the import, or move the method to a file that is not a _test.go file.", typeName),
-			Kind: packages.ListError,
 		})
 		p.checkFiles(normal)
 	}
-	return p.listed.Types, nil
+	return p.types, nil
 }
 
 // checkTestAndXTestFiles adds the Test files of p to its package, if
@@ -99,7 +97,7 @@ func (c *workspaceCheck) checkTestAndXTestFiles(p *workspacePackage) []*workspac
 	_, tests := c.normalAndTestOrXTestFiles(p)
 	if p.testCheck == checkTestsAfterNormalFiles && len(tests) > 0 {
 		p.checkFiles(tests)
-		c.reportImportNameConflicts(p.listed)
+		c.reportImportNameConflicts(p)
 	}
 	if p.xTest != nil {
 		c.startCheck(p.xTest)
@@ -107,6 +105,14 @@ func (c *workspaceCheck) checkTestAndXTestFiles(p *workspacePackage) []*workspac
 		p.xTest.checkFiles(xTests)
 	}
 	return p.withXTest()
+}
+
+// fileName gives the absolute path of the file of pos, or "".
+func (c *workspaceCheck) fileName(pos token.Pos) string {
+	if file := c.cfg.Fset.File(pos); file != nil {
+		return file.Name()
+	}
+	return ""
 }
 
 // importPackage gives the types of the package that pkg imports as path. The
@@ -132,8 +138,7 @@ func (c *workspaceCheck) importPackage(pkg *packages.Package, path string) (*typ
 
 // isInTestOrXTestFile reports whether pos is in a _test.go file.
 func (c *workspaceCheck) isInTestOrXTestFile(pos token.Pos) bool {
-	file := c.cfg.Fset.File(pos)
-	return file != nil && isTestOrXTestFile(file.Name())
+	return isTestOrXTestFile(c.fileName(pos))
 }
 
 // listExportFiles asks go list for the export files of the direct dependencies,
@@ -184,6 +189,22 @@ func (c *workspaceCheck) normalAndTestOrXTestFiles(p *workspacePackage) (normal,
 		}
 	}
 	return normal, testsOrXTests
+}
+
+// parseMissingFiles parses each listed file of p that is not in c.files, and
+// adds it there.
+func (c *workspaceCheck) parseMissingFiles(p *workspacePackage) error {
+	for _, absPath := range p.listed.GoFiles {
+		if c.files[absPath] != nil {
+			continue
+		}
+		file, err := parseFile(c.cfg, absPath)
+		if err != nil {
+			return err
+		}
+		c.files[absPath] = file
+	}
+	return nil
 }
 
 // prepareExportDataTypes gives the reader of the export data our version of
@@ -244,33 +265,29 @@ func (c *workspaceCheck) readDependency(dep *packages.Package) (*types.Package, 
 	return pkg, nil
 }
 
-// reportHiddenTestNames adds an error to pkg for each use of a name that a Test
-// file declares and that pkg cannot see. The go command compiles a package
-// without its Test files for other packages. Here each importer gets the
-// package with its Test files, so the type checker can accept such a use.
-func (c *workspaceCheck) reportHiddenTestNames(pkg *packages.Package) {
-	for ident, obj := range pkg.TypesInfo.Uses {
+// reportHiddenTestNames reports each use in p of a name that a Test file
+// declares and that p cannot see. The go command compiles a package without its
+// Test files for other packages. Here each importer gets the package with its
+// Test files, so the type checker can accept such a use.
+func (c *workspaceCheck) reportHiddenTestNames(p *workspacePackage) {
+	for ident, obj := range p.info.Uses {
 		isTestOrXTestName := obj.Pkg() != nil && c.isInTestOrXTestFile(obj.Pos())
 		if !isTestOrXTestName {
 			continue
 		}
-		isFromSameFolder := obj.Pkg() == pkg.Types || obj.Pkg().Path() == pkg.ForTest
+		isFromSameFolder := obj.Pkg() == p.types || obj.Pkg().Path() == p.listed.ForTest
 		isVisible := isFromSameFolder && c.isInTestOrXTestFile(ident.Pos())
 		if !isVisible {
-			pkg.Errors = append(pkg.Errors, packages.Error{
-				Pos:  c.cfg.Fset.Position(ident.Pos()).String(),
-				Msg:  fmt.Sprintf("undefined: %s (a _test.go file of %s declares it, and only the tests of that package can use it)", ident.Name, obj.Pkg().Path()),
-				Kind: packages.TypeError,
-			})
+			c.reportTypeError(p, ident.Pos(), fmt.Sprintf("undefined: %s (a _test.go file of %s declares it, and only the tests of that package can use it)", ident.Name, obj.Pkg().Path()))
 		}
 	}
 }
 
-// reportImportNameConflicts adds an error to pkg for each name that a Test file
-// declares and that a normal file has from an import. The type checker compares
-// these names only between the files that it checks together.
-func (c *workspaceCheck) reportImportNameConflicts(pkg *packages.Package) {
-	scope := pkg.Types.Scope()
+// reportImportNameConflicts reports each name that a Test file of p declares
+// and that a normal file has from an import. The type checker compares these
+// names only between the files that it checks together.
+func (c *workspaceCheck) reportImportNameConflicts(p *workspacePackage) {
+	scope := p.types.Scope()
 	for fileScope := range scope.Children() {
 		if c.isInTestOrXTestFile(fileScope.Pos()) {
 			continue
@@ -282,40 +299,41 @@ func (c *workspaceCheck) reportImportNameConflicts(pkg *packages.Package) {
 			declared := scope.Lookup(name)
 			isDeclaredInTest := declared != nil && c.isInTestOrXTestFile(declared.Pos())
 			if isDeclaredInTest {
-				pkg.Errors = append(pkg.Errors, packages.Error{
-					Pos:  c.cfg.Fset.Position(declared.Pos()).String(),
-					Msg:  fmt.Sprintf("%s already declared through an import in %s", name, filepath.Base(c.cfg.Fset.File(fileScope.Pos()).Name())),
-					Kind: packages.TypeError,
-				})
+				c.reportTypeError(p, declared.Pos(), fmt.Sprintf("%s already declared through an import in %s", name, filepath.Base(c.fileName(fileScope.Pos()))))
 			}
 		}
 	}
 }
 
-// reportMissingBodies adds an error to pkg for each function with no body. The
+// reportMissingBodies reports each function of p with no body. The
 // compiler reports them, but the type checker reports only init and the generic
 // functions. A go:linkname directive allows a function with no body, and so does
 // the name "_". The bodies can be outside the Go files of a package that has
 // files of another language, uses cgo, or has a go:wasmimport directive. Such a
 // package gets no error. A package with a syntax error also gets none, like in
 // the compiler.
-func (c *workspaceCheck) reportMissingBodies(pkg *packages.Package) {
-	hasOtherLanguage := len(pkg.OtherFiles) > 0
-	hasSyntaxError := slices.ContainsFunc(pkg.Errors, func(err packages.Error) bool { return err.Kind == packages.ParseError })
-	if hasOtherLanguage || hasSyntaxError {
+func (c *workspaceCheck) reportMissingBodies(p *workspacePackage) {
+	hasOtherLanguage := len(p.listed.OtherFiles) > 0
+	if hasOtherLanguage {
 		return
 	}
+	var files []*File
+	for _, absPath := range p.listed.GoFiles {
+		if file := c.files[absPath]; p.hasFileInCheck(file) {
+			files = append(files, file)
+		}
+	}
 	hasLinkname := map[string]bool{} // by function name
-	for _, file := range pkg.Syntax {
-		if canHaveBodiesOutsideGo(file) {
+	for _, file := range files {
+		if file.hasSyntaxError() || canHaveBodiesOutsideGo(file.Syntax) {
 			return
 		}
-		for _, name := range directiveArgs(file, "//go:linkname") {
+		for _, name := range directiveArgs(file.Syntax, "//go:linkname") {
 			hasLinkname[name] = true
 		}
 	}
-	for _, file := range pkg.Syntax {
-		for _, decl := range file.Decls {
+	for _, file := range files {
+		for _, decl := range file.Syntax.Decls {
 			funcDecl, ok := decl.(*ast.FuncDecl)
 			if !ok || funcDecl.Body != nil {
 				continue
@@ -324,22 +342,27 @@ func (c *workspaceCheck) reportMissingBodies(pkg *packages.Package) {
 			isReportedByChecker := name == "init" || isGeneric(funcDecl.Type.TypeParams)
 			canLackBody := name == "_" || hasLinkname[name]
 			if !isReportedByChecker && !canLackBody {
-				pkg.Errors = append(pkg.Errors, packages.Error{
-					Pos:  c.cfg.Fset.Position(funcDecl.Name.Pos()).String(),
-					Msg:  "missing function body",
-					Kind: packages.TypeError,
-				})
+				c.reportTypeError(p, funcDecl.Name.Pos(), "missing function body")
 			}
 		}
 	}
 }
 
+// reportTypeError adds a type error of p to the file of pos. It drops an error
+// outside the files of p. The type checker gives one when p declares a name
+// that it has from a dot import: after the error in p, it tells the other
+// declaration.
+func (c *workspaceCheck) reportTypeError(p *workspacePackage, pos token.Pos, msg string) {
+	if file := c.files[c.fileName(pos)]; file != nil && p.hasFileInCheck(file) {
+		file.report(DiagType, pos, msg)
+	}
+}
+
 // startCheck gives p its empty types, and the checker that fills them. The
-// checker adds each error to p.listed, and checks no call into C.
+// checker reports each error at its file, and checks no call into C.
 func (c *workspaceCheck) startCheck(p *workspacePackage) {
-	pkg := p.listed
-	pkg.Types = types.NewPackage(pkg.PkgPath, pkg.Name)
-	pkg.TypesInfo = &types.Info{
+	p.types = types.NewPackage(p.listed.PkgPath, p.listed.Name)
+	p.info = &types.Info{
 		Defs: map[*ast.Ident]types.Object{},
 		Uses: map[*ast.Ident]types.Object{},
 	}
@@ -347,22 +370,18 @@ func (c *workspaceCheck) startCheck(p *workspacePackage) {
 		FakeImportC: true,
 		Sizes:       c.sizes,
 		Importer: importerFunc(func(path string) (*types.Package, error) {
-			return c.importPackage(pkg, path)
+			return c.importPackage(p.listed, path)
 		}),
 		Error: func(err error) {
 			if typeErr, ok := errors.AsType[types.Error](err); ok {
-				pkg.Errors = append(pkg.Errors, packages.Error{
-					Pos:  typeErr.Fset.Position(typeErr.Pos).String(),
-					Msg:  typeErr.Msg,
-					Kind: packages.TypeError,
-				})
+				c.reportTypeError(p, typeErr.Pos, typeErr.Msg)
 			}
 		},
 	}
-	if pkg.Module != nil && pkg.Module.GoVersion != "" {
-		config.GoVersion = "go" + pkg.Module.GoVersion
+	if p.listed.Module != nil && p.listed.Module.GoVersion != "" {
+		config.GoVersion = "go" + p.listed.Module.GoVersion
 	}
-	p.checker = types.NewChecker(config, c.cfg.Fset, pkg.Types, pkg.TypesInfo)
+	p.checker = types.NewChecker(config, c.cfg.Fset, p.types, p.info)
 }
 
 // workspacePackage is a package with its Test files, or an XTest package. The
@@ -370,41 +389,44 @@ func (c *workspaceCheck) startCheck(p *workspacePackage) {
 // files. So a _test.go file can import a package that imports the tested
 // package. testCheck gives the exceptions.
 type workspacePackage struct {
-	listed *packages.Package // the package from go list; the check adds the syntax, the types and the errors
-	xTest  *workspacePackage // the XTest package, or nil
+	listed     *packages.Package // the metadata of go list
+	xTest      *workspacePackage // the XTest package, or nil
+	listErrors []packages.Error  // the package problems from go list and the loader, also for the XTest package
 
-	checker   *types.Checker
+	// startCheck sets these.
+	checker *types.Checker
+	types   *types.Package
+	info    *types.Info
+
 	testCheck testCheck // the decision of checkNormalFiles
 }
 
-// checkFiles type-checks files, and adds their declarations to p.listed.Types.
-// It also adds their syntax and their syntax errors to p.listed.
+// checkFiles type-checks files, and adds their declarations to p.types.
 func (p *workspacePackage) checkFiles(files []*File) {
 	var syntax []*ast.File
 	for _, file := range files {
+		file.TypesInfo = p.info
 		syntax = append(syntax, file.Syntax)
-		for _, syntaxErr := range file.SyntaxErrors {
-			p.listed.Errors = append(p.listed.Errors, packages.Error{
-				Pos:  syntaxErr.Pos.String(),
-				Msg:  syntaxErr.Msg,
-				Kind: packages.ParseError,
-			})
-		}
 	}
-	p.listed.Syntax = append(p.listed.Syntax, syntax...)
 	_ = p.checker.Files(syntax) // startCheck collects the errors
+}
+
+// hasFileInCheck reports whether the check of p type-checks file. Each check
+// has its own types.Info.
+func (p *workspacePackage) hasFileInCheck(file *File) bool {
+	return file.TypesInfo == p.info
 }
 
 // hasTypes reports whether p has types. They can be incomplete: see
 // isCheckingNormalFiles.
 func (p *workspacePackage) hasTypes() bool {
-	return p.listed.Types != nil
+	return p.types != nil
 }
 
 // isCheckingNormalFiles reports whether the check of the normal files of p
 // started and is not complete.
 func (p *workspacePackage) isCheckingNormalFiles() bool {
-	return p.hasTypes() && !p.listed.Types.Complete()
+	return p.hasTypes() && !p.types.Complete()
 }
 
 // withXTest gives p and, when p has one, its XTest package.
@@ -415,11 +437,6 @@ func (p *workspacePackage) withXTest() []*workspacePackage {
 	return []*workspacePackage{p, p.xTest}
 }
 
-// IsXTest reports whether pkg is the XTest package of a folder.
-func IsXTest(pkg *packages.Package) bool {
-	return pkg.ForTest != "" && pkg.ForTest != pkg.PkgPath
-}
-
 // canHaveBodiesOutsideGo reports whether the functions of file can have their
 // bodies outside the Go files: file uses cgo or has a go:wasmimport directive.
 func canHaveBodiesOutsideGo(file *ast.File) bool {
@@ -427,11 +444,10 @@ func canHaveBodiesOutsideGo(file *ast.File) bool {
 }
 
 // checkPackages type-checks the packages of listed, which has only the
-// metadata of go list. It adds their syntax, types and errors. It gives one
-// package for the normal files and the Test files of a folder, and one for the
-// XTest files. It takes the syntax from files, and adds to files each listed
-// file that is not there, for example a file that is new on disk since the walk.
-func checkPackages(cfg Config, listed []*packages.Package, files map[string]*File) ([]*packages.Package, error) {
+// metadata of go list, and gives them by import path. It adds the types and the
+// errors to files. It also adds to files each listed file that is not there,
+// for example a file that is new on disk since the walk.
+func checkPackages(cfg Config, listed []*packages.Package, files map[string]*File) (map[string]*workspacePackage, error) {
 	c := &workspaceCheck{
 		cfg:                   cfg,
 		files:                 files,
@@ -440,7 +456,7 @@ func checkPackages(cfg Config, listed []*packages.Package, files map[string]*Fil
 	}
 	for _, p := range c.workspaceByImportPath {
 		for _, pkg := range p.withXTest() {
-			if err := parseMissingFiles(cfg, pkg.listed, files); err != nil {
+			if err := c.parseMissingFiles(pkg); err != nil {
 				return nil, err
 			}
 		}
@@ -456,18 +472,15 @@ func checkPackages(cfg Config, listed []*packages.Package, files map[string]*Fil
 		// The only error is an import cycle, and no check is in progress here.
 		_, _ = c.checkNormalFiles(c.workspaceByImportPath[importPath])
 	}
-	var checked []*packages.Package
 	for _, importPath := range importPaths {
 		p := c.workspaceByImportPath[importPath]
 		checkedPackages := c.checkTestAndXTestFiles(p)
 		for _, pkg := range checkedPackages {
-			c.reportHiddenTestNames(pkg.listed)
-			c.reportMissingBodies(pkg.listed)
-			pkg.listed.Errors = uniqueErrors(cfg.RootDir, pkg.listed.Errors)
-			checked = append(checked, pkg.listed)
+			c.reportHiddenTestNames(pkg)
+			c.reportMissingBodies(pkg)
 		}
 	}
-	return checked, nil
+	return c.workspaceByImportPath, nil
 }
 
 // directiveArgs gives the first argument of each directive of file with this
@@ -519,18 +532,13 @@ func groupByImportPath(listed []*packages.Package) map[string]*workspacePackage 
 			p = &workspacePackage{}
 			grouped[importPath] = p
 		}
+		p.listErrors = append(p.listErrors, pkg.Errors...)
 		hasNoPackageYet := p.listed == nil
 		switch {
-		case IsXTest(pkg):
+		case isXTest(pkg):
 			p.xTest = &workspacePackage{listed: pkg}
-		case hasNoPackageYet:
+		case hasNoPackageYet || hasTestFiles(pkg):
 			p.listed = pkg
-		default: // the same package, with or without its Test files
-			listErrors := slices.Concat(p.listed.Errors, pkg.Errors)
-			if hasTestFiles(pkg) {
-				p.listed = pkg
-			}
-			p.listed.Errors = listErrors
 		}
 	}
 	return grouped
@@ -552,8 +560,8 @@ func hasTestFiles(pkg *packages.Package) bool {
 // depends on p. go list finds this. The Imports cannot tell it, because
 // go/packages removes from them an import that closes a cycle.
 func hasTestImportCycle(p *workspacePackage) bool {
-	return slices.ContainsFunc(p.listed.Errors, func(err packages.Error) bool {
-		return err.Kind == packages.ListError && strings.HasPrefix(err.Msg, "import cycle not allowed in test")
+	return slices.ContainsFunc(p.listErrors, func(err packages.Error) bool {
+		return strings.HasPrefix(err.Msg, "import cycle not allowed in test")
 	})
 }
 
@@ -591,6 +599,11 @@ func isTestBinary(pkg *packages.Package) bool {
 // isTestOrXTestFile reports whether the Go file at absPath is a _test.go file.
 func isTestOrXTestFile(absPath string) bool {
 	return strings.HasSuffix(absPath, "_test.go")
+}
+
+// isXTest reports whether pkg is the XTest package of a folder.
+func isXTest(pkg *packages.Package) bool {
+	return pkg.ForTest != "" && pkg.ForTest != pkg.PkgPath
 }
 
 // maybeGenericTypeWithTestMethod gives the name of a generic type of normal, or
@@ -650,28 +663,4 @@ func typeSpecs(files []*File) []*ast.TypeSpec {
 		}
 	}
 	return specs
-}
-
-// uniqueErrors gives each error one time. go list and the parser report the
-// same syntax error. The check of the normal files and the check of the Test
-// files report the same initialization cycle. The position of an error of go
-// list can be relative to rootDir. The error of the parser stays, not the one
-// of go list, because its kind tells that it is a problem of a file.
-func uniqueErrors(rootDir string, errs []packages.Error) []packages.Error {
-	slices.SortStableFunc(errs, func(a, b packages.Error) int {
-		return cmp.Compare(b.Kind, a.Kind) // ParseError comes before ListError
-	})
-	type problem struct{ pos, msg string }
-	seen := map[problem]bool{}
-	return slices.DeleteFunc(errs, func(err packages.Error) bool {
-		pos := err.Pos
-		isRelative := pos != "" && !filepath.IsAbs(pos)
-		if isRelative {
-			pos = filepath.Join(rootDir, pos)
-		}
-		key := problem{pos, err.Msg}
-		found := seen[key]
-		seen[key] = true
-		return found
-	})
 }

@@ -25,21 +25,21 @@ func (vfs *OverlayFS) DeleteFile(absPath string, target Target) {
 	vfs.tombstoned[cPath] = target
 }
 
-// DirtyFilesOverlay maps every dirty absolute path to its current
-// in-memory content, for go/packages to load in place of disk. A dirty
-// path with no matching file is silently skipped.
-func (vfs *OverlayFS) DirtyFilesOverlay(internalPkgs map[string]*InternalPackage) map[string][]byte {
+// DirtyFilesOverlay gives the content in memory of each dirty file, by
+// absolute path. The loader reads it and not the disk. It skips a dirty path
+// that has no file in internalPkgs.
+func (vfs *OverlayFS) DirtyFilesOverlay(internalPkgs map[string]*Package) map[string][]byte {
 	overlay := make(map[string][]byte, len(vfs.dirty))
 	for absPath, target := range vfs.dirty {
-		ip, ok := internalPkgs[target.ImportPath]
+		pkg, ok := internalPkgs[target.ImportPath]
 		if !ok {
 			continue
 		}
-		file, err := ip.FileAt(target.FileName)
-		if err != nil || file.Syntax.AbsPath != absPath {
+		file, err := pkg.FileAt(target.FileName)
+		if err != nil || file.AbsPath != absPath {
 			continue
 		}
-		overlay[absPath] = file.Source()
+		overlay[absPath] = file.Source
 	}
 	return overlay
 }

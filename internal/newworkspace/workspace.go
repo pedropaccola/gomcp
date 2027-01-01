@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/pedropaccola/gomcp/internal/loader"
 	"github.com/pedropaccola/gomcp/internal/newmodel"
 )
 
@@ -25,13 +26,12 @@ type Workspace struct {
 
 	rootDir string
 
-	vfs      *OverlayFS
-	fset     *token.FileSet
-	depGraph *DependencyGraph
+	vfs  *OverlayFS
+	fset *token.FileSet
 
 	// both maps keyed by ImportPath.
-	internalPkgs map[string]*InternalPackage
-	externalPkgs map[string]*ExternalPackage
+	internalPkgs map[string]*Package
+	externalPkgs map[string]*Package
 }
 
 // Diagnostics returns every problem currently recorded across the
@@ -44,12 +44,13 @@ func (w *Workspace) Diagnostics() []newmodel.DiagnosticEntry {
 
 	entries := []newmodel.DiagnosticEntry{}
 	for _, pkg := range w.internalPkgs {
-		for _, diag := range pkg.AllDiagnostics() {
-			entries = append(entries, newmodel.DiagnosticEntry{
-				Target:   diag.Target.RenderSymbol(),
-				DiagKind: diag.Kind.String(),
-				Message:  diag.Msg,
-			})
+		for _, diag := range pkg.Diagnostics {
+			entries = append(entries, diagnosticEntryFrom(pkg.Target(), diag))
+		}
+		for _, file := range pkg.AllFiles() {
+			for _, diag := range file.Diagnostics {
+				entries = append(entries, diagnosticEntryFrom(file.targetAt(diag.Pos), diag))
+			}
 		}
 	}
 	return entries
@@ -284,7 +285,6 @@ func (w *Workspace) Rebuild(ctx context.Context) ([]string, error) {
 
 	w.fset = fresh.fset
 	w.vfs = fresh.vfs
-	w.depGraph = fresh.depGraph
 	w.internalPkgs = fresh.internalPkgs
 	w.externalPkgs = fresh.externalPkgs
 
@@ -352,8 +352,8 @@ func (w *Workspace) ResolveModules() []newmodel.PackageEntryShort {
 	seen := make(map[string]bool)
 	entries := []newmodel.PackageEntryShort{}
 	for _, pkg := range w.internalPkgs {
-		mp := pkg.ModulePath()
-		if mp == "" || seen[mp] {
+		mp := pkg.ModulePath
+		if seen[mp] {
 			continue
 		}
 		seen[mp] = true
@@ -443,12 +443,12 @@ func (w *Workspace) belongsToLoadedModule(importPath string) bool {
 			(importPath == modulePath || strings.HasPrefix(importPath, modulePath+"/"))
 	}
 	for _, pkg := range w.internalPkgs {
-		if under(pkg.ModulePath()) {
+		if under(pkg.ModulePath) {
 			return true
 		}
 	}
 	for _, pkg := range w.externalPkgs {
-		if under(pkg.ModulePath()) {
+		if under(pkg.ModulePath) {
 			return true
 		}
 	}
@@ -501,7 +501,7 @@ func (w *Workspace) resolveFile(t Target, includeExternal bool) (File, error) {
 
 // resolvePackage looks up target, consulting externalPkgs only when
 // includeExternal is set.
-func (w *Workspace) resolvePackage(target Target, includeExternal bool) (Package, error) {
+func (w *Workspace) resolvePackage(target Target, includeExternal bool) (*Package, error) {
 	if pkg, ok := w.internalPkgs[target.ImportPath]; ok {
 		return pkg, nil
 	}
@@ -527,9 +527,16 @@ func NewWorkspace(rootDir string) *Workspace {
 		rootDir:      rootDir,
 		vfs:          NewOverlayFS(),
 		fset:         token.NewFileSet(),
-		depGraph:     NewDependencyGraph(),
-		internalPkgs: make(map[string]*InternalPackage),
-		externalPkgs: make(map[string]*ExternalPackage),
+		internalPkgs: make(map[string]*Package),
+		externalPkgs: make(map[string]*Package),
+	}
+}
+
+func diagnosticEntryFrom(target Target, diag loader.Diagnostic) newmodel.DiagnosticEntry {
+	return newmodel.DiagnosticEntry{
+		Target:   target.RenderSymbol(),
+		DiagKind: string(diag.Kind),
+		Message:  diag.Msg,
 	}
 }
 
@@ -554,8 +561,8 @@ func symbolEntryFrom(sym Symbol) newmodel.SymbolEntry {
 func symbolEntryShortFrom(sym Symbol) newmodel.SymbolEntryShort {
 	return newmodel.SymbolEntryShort{
 		Target:          sym.Target.RenderSymbol(),
-		FileAccess:      sym.Access.String(),
-		TypeChecked:     sym.IsTypeChecked(),
+		FileAccess:      sym.File.Access.String(),
+		TypeChecked:     sym.File.IsTypeChecked(),
 		SymbolKind:      sym.Kind.String(),
 		SymbolSignature: sym.Signature(),
 	}
