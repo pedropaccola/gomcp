@@ -72,8 +72,7 @@ func (w *Workspace) InstallInternal(ctx context.Context, patterns ...string) err
 // own group, one per directory regardless of how many adhoc files it
 // holds. parseErrs carries each file's own parse diagnostics, if any —
 // the only diagnostic kind an adhoc file can ever have, since it's
-// never type-checked and never discovered via go/packages in the first
-// place.
+// never type-checked.
 func (w *Workspace) buildAdhocGroups(files map[string]*ast.File, meta map[string]loader.FileMeta, src map[string][]byte, parseErrs map[string]error) map[string]*adhocGroup {
 	byDir := make(map[string]*adhocGroup)
 	for absPath, astFile := range files {

@@ -313,9 +313,9 @@ type Package interface {
 	ModulePath() string
 }
 
-// PackageVariant is one type-checked package produced by packages.Load:
-// Standard+InternalTest (as Prod) or ExternalTest (as XTest). Carries
-// no identity of its own.
+// PackageVariant is one type-checked package of a folder: the package with
+// its Test files (Prod), or the XTest package (XTest). It has no import path
+// of its own.
 type PackageVariant struct {
 	Files       map[string]*Syntax // keyed by basename
 	Types       *types.Package

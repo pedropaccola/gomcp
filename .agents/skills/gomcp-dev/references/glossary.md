@@ -21,7 +21,8 @@ give it after "In code:".
 | internal package | A package of the workspace. In code: `InternalPackage`. | local package |
 | external package | A dependency, which the server loads at its first use and never changes. In code: `ExternalPackage`. | dependency package |
 | variant | One type-checked package of a folder: the package with its own tests, or the external test package. In code: `PackageVariant`; `Prod` and `XTest` of `LoadedPackages`. | unit |
-| adhoc file | A Go file that `go/packages` does not compile, for example one that a build tag excludes. In code: `AdhocFiles`, `AdhocReason`. | ignored file, orphan |
+| normal file | A Go file of a package that is not a `_test.go` file. | production file, source file |
+| adhoc file | A Go file that the loader parses but does not type-check, for example one that a build tag excludes. In code: `AdhocFiles`, `AdhocReason`. | ignored file, orphan |
 | symbol | One name that a top-level declaration or a method declares. A grouped declaration holds many symbols. "Declaration" is the Go syntax. In code: `Symbol`, `SymbolKind`. | member, decl |
 | diagnostic | A problem of a load, a parse or a type check, at a target. In code: `Diagnostic`, `DiagKind`. | error, issue |
 | entry | One item of the output of a tool. In code: the `Entry` types of `newmodel`. | dto, row |

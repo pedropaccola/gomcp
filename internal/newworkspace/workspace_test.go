@@ -407,8 +407,8 @@ func TestFindMethods(t *testing.T) {
 }
 
 // TestFindReferences exercises the real loader: object identity across
-// packages only holds within one packages.Load session, so a
-// hand-built fixture cannot stand in for it.
+// packages only holds within one load, so a hand-built fixture cannot
+// stand in for it.
 func TestFindReferences(t *testing.T) {
 	dir := t.TempDir()
 	for _, sub := range []string{"core", "consumer"} {
@@ -710,9 +710,8 @@ func TestResolvePackageLookup(t *testing.T) {
 	}
 }
 
-// TestWorkspaceDiagnostics exercises the real loader: every diagnostic
-// reported here is produced by go/packages at install time, and the
-// positions attribution depends on are its own.
+// TestWorkspaceDiagnostics exercises the real loader: the loader makes the
+// diagnostics and their positions.
 func TestWorkspaceDiagnostics(t *testing.T) {
 	dir := t.TempDir()
 	for _, sub := range []string{"broken", "badimport", "badconstraint", "clean"} {

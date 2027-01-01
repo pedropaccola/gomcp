@@ -22,8 +22,7 @@ const (
 	ReasonSibling AdhocReason = "sibling" // shares a directory with an already-compiled package
 )
 
-// AdhocReason explains how a file outside go/packages' own compiled set
-// had its import path derived.
+// AdhocReason tells how the loader found the import path of an adhoc file.
 type AdhocReason string
 
 // Config is the input of Load and LoadExternal. RootDir is the folder
@@ -53,13 +52,17 @@ type FileMeta struct {
 
 // Result is the output of Load and LoadExternal. LoadedPkgs and Src
 // always cover every file of the build, Src keyed by absPath.
+// Load gives at most two packages for a folder: the package with its Test
+// files, and the XTest package. All the packages of one Load share one
+// *types.Package for each import path.
+// When Load leaves out the _test.go files of a package, they are adhoc
+// files and not in LoadedPkgs.
 // AdhocFiles/AdhocSrc cover every ignored, hidden, or orphaned .go file
-// Load additionally discovered — files go/packages never reports at all
-// — with AdhocMeta carrying each one's resolved import path and how it
-// was derived, and AdhocParseErrors one entry per adhoc path that failed
-// to parse cleanly (parser.ParseFile still returns a best-effort partial
-// AST for those, so a parse error is never a reason a path is missing
-// from AdhocFiles).
+// Load additionally discovered, with AdhocMeta carrying each one's
+// resolved import path and how it was derived, and AdhocParseErrors one
+// entry per adhoc path that failed to parse cleanly (parser.ParseFile
+// still returns a best-effort partial AST for those, so a parse error is
+// never a reason a path is missing from AdhocFiles).
 // LoadExternal never populates any of the Adhoc* fields: a dependency's
 // own ignored/hidden files are never discovered or resolved.
 type Result struct {
@@ -72,15 +75,14 @@ type Result struct {
 }
 
 // adhocResolver holds the transient state needed to discover every file
-// go/packages didn't already compile, and to resolve each one's own
-// import path.
+// that is not type-checked, and to resolve each one's own import path.
 type adhocResolver struct {
 	cfg                     Config
-	alreadyResolvedFiles    map[string]bool            // absPath -> already compiled by go/packages
+	alreadyResolvedFiles    map[string]bool            // absPath -> already type-checked
 	dirToCompiledDir        map[string]packageIdentity // compiled dir -> its package's identity
 	dirToModulePath         map[string]string          // dir containing a go.mod -> its module path
 	dirToReplacedModulePath map[string]string          // absolute replace-target dir -> the module path it replaces
-	candidateFiles          map[string]bool            // every .go file found that go/packages didn't already compile
+	candidateFiles          map[string]bool            // every .go file found that is not type-checked
 }
 
 // discover walks every directory patterns names, collecting every .go
