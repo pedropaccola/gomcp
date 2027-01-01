@@ -23,7 +23,8 @@ the pass scope (see the glossary), not a diff.
 4. The dev agent reads the file of a candidate and the code around it before it
    applies the candidate. It drops a candidate that "Not candidates" or "Rules"
    refuses. It applies only the selected candidates. It makes one commit for
-   each run group, or for each part of a split run group. Its report gives each
+   each run group, or for each part of a split run group. A comment change can
+   need a second commit, by "Commits" of `code-review.md`. Its report gives each
    candidate that it dropped or applied in part, with the reason.
 5. The session that runs the pass tells the user these candidates. It adds a
    refused or dropped candidate to "Not candidates", with its reason, when a

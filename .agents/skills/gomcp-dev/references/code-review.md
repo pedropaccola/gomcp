@@ -1,9 +1,9 @@
 # The brief of a review agent
 
 You review one change before it goes to main. Do not edit, commit or push.
-The agent that gives you this brief also gives you the diff and the commit
-message. It also gives you the plan or the request of the user, and the
-checks of the change.
+The agent that gives you this brief also gives you the diff of each commit
+and its message. It also gives you the plan or the request of the user, and
+the checks of the change.
 
 The change is in the main checkout, and nobody edits it during your review.
 Read the `.go` files there with the tools of the gomcp server. When a tool
@@ -84,6 +84,18 @@ Such a finding names the candidate, not a criterion.
 - A comment that belongs to a declaration or to the package clause. A gomcp
   edit can lose a comment between two declarations.
 - The long form of each flag of a command, when the command has one.
+
+## Commits
+
+When a commit changes the code of a declaration, it also has the changes to
+the comments of this declaration. In a grouped declaration, apply this to
+each symbol separately. The doc comment of the package belongs to no
+declaration. A new declaration or a new file goes into the code commit with
+all its comments.
+
+Each other change to a comment goes into a separate `docs:` commit. When there
+is a code commit, the `docs:` commit comes directly after it. So the user can
+review the code without these comment changes.
 
 ## Findings
 

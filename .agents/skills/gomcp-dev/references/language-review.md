@@ -2,7 +2,7 @@
 
 You review the text of one change before it goes to main. Do not edit,
 commit or push. The agent that gives you this brief also gives you the diff
-and the commit message.
+of each commit and its message.
 
 The change is in the main checkout, and nobody edits it during your review.
 Read the `.go` files there with the tools of the gomcp server. When a tool

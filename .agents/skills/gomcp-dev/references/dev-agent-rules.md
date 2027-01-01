@@ -3,6 +3,7 @@
 ## What to read first
 
 - Before you change code, read `code-review.md`. Write code by its criteria.
+- Before you change a comment, read "Commits" of `code-review.md`.
 - Before you change a test, read `tests.md`.
 - Before you write a text or a name, read `language.md` and `glossary.md`.
   Write each text in STE.
