@@ -921,7 +921,13 @@ func TestWorkspaceRebuild(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		file.Source = []byte("package keep\n\nfunc Keep() string { return \"edited\" }\n")
+		edited, err := w.snapshot.Recheck(context.Background(), map[string][]byte{
+			keepPath: []byte("package keep\n\nfunc Keep() string { return \"edited\" }\n"),
+		})
+		if err != nil {
+			t.Fatalf("Recheck: %v", err)
+		}
+		w.InstallInternal(edited)
 		w.vfs.MarkDirty(keepPath, file.Target)
 
 		discarded, err := w.Rebuild(context.Background())
@@ -1046,9 +1052,9 @@ func TestWorkspaceRebuildAndLazyExternalLoad(t *testing.T) {
 	})
 }
 
-// TestWorkspaceRebuildLeavesStateOnError pins that a failed load never
-// costs the caller the workspace it already had.
-func TestWorkspaceRebuildLeavesStateOnError(t *testing.T) {
+// TestWorkspaceRebuildKeepsSnapshotOnError checks that a failed load does not
+// change the workspace.
+func TestWorkspaceRebuildKeepsSnapshotOnError(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1060,17 +1066,16 @@ func TestWorkspaceRebuildLeavesStateOnError(t *testing.T) {
 	if _, err := w.Rebuild(context.Background()); err != nil {
 		t.Fatalf("Rebuild: %v", err)
 	}
-	before := w.internalPkgs
-	beforeFset := w.fset
+	before := w.snapshot
 
-	// A cancelled context fails the load at the driver level.
+	// A cancelled context makes the load fail.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := w.Rebuild(ctx); err == nil {
 		t.Fatal("Rebuild with a cancelled context succeeded, want an error")
 	}
-	if len(w.internalPkgs) != len(before) || w.fset != beforeFset {
-		t.Error("a failed Rebuild replaced workspace state")
+	if w.snapshot != before {
+		t.Error("a failed Rebuild replaced the snapshot")
 	}
 	if _, ok := w.internalPkgs["errtest/pkg"]; !ok {
 		t.Error("errtest/pkg lost after a failed Rebuild")

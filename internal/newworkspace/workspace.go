@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go/token"
 	"go/types"
 	"regexp"
 	"strings"
@@ -26,8 +25,8 @@ type Workspace struct {
 
 	rootDir string
 
-	vfs  *OverlayFS
-	fset *token.FileSet
+	vfs      *OverlayFS
+	snapshot *loader.Snapshot // has the packages of internalPkgs
 
 	// both maps keyed by ImportPath.
 	internalPkgs map[string]*Package
@@ -265,28 +264,23 @@ func (w *Workspace) FindSymbolsMatching(pattern string) ([]newmodel.SymbolEntryS
 	return entries, nil
 }
 
-// Rebuild loads every internal package under rootDir and installs it
-// wholesale, discarding every unflushed edit and pending deletion, and
-// reports the targets it discarded. An empty workspace has nothing to
-// discard.
-// The fresh state is built before anything is replaced, so a failed load
-// leaves the current workspace untouched.
+// Rebuild loads the packages below rootDir and installs them. It discards each
+// edit and each deletion that is not flushed, and gives their targets. When the
+// load fails, the workspace does not change.
 func (w *Workspace) Rebuild(ctx context.Context) ([]string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	// Captured before the swap, which replaces the overlay holding them.
+	// Read these first: the code below replaces w.vfs.
 	marked := w.vfs.MarkedTargets()
 
-	fresh := NewWorkspace(w.rootDir)
-	if err := fresh.InstallInternal(ctx); err != nil {
+	snapshot, err := loader.Load(ctx, w.rootDir)
+	if err != nil {
 		return nil, err
 	}
-
-	w.fset = fresh.fset
-	w.vfs = fresh.vfs
-	w.internalPkgs = fresh.internalPkgs
-	w.externalPkgs = fresh.externalPkgs
+	w.InstallInternal(snapshot)
+	w.vfs = NewOverlayFS()
+	w.externalPkgs = make(map[string]*Package)
 
 	discarded := make([]string, 0, len(marked))
 	for _, target := range marked {
@@ -526,7 +520,7 @@ func NewWorkspace(rootDir string) *Workspace {
 	return &Workspace{
 		rootDir:      rootDir,
 		vfs:          NewOverlayFS(),
-		fset:         token.NewFileSet(),
+		snapshot:     &loader.Snapshot{},
 		internalPkgs: make(map[string]*Package),
 		externalPkgs: make(map[string]*Package),
 	}

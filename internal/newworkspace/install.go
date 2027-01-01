@@ -12,7 +12,7 @@ import (
 // has only the import path of the module itself. The caller must hold
 // mu.Lock().
 func (w *Workspace) InstallExternal(ctx context.Context, importPaths ...string) error {
-	loaded, err := loader.LoadExternal(w.loaderConfig(ctx), importPaths...)
+	loaded, err := w.snapshot.LoadExternal(ctx, importPaths...)
 	if err != nil {
 		return err
 	}
@@ -28,24 +28,12 @@ func (w *Workspace) InstallExternal(ctx context.Context, importPaths ...string) 
 	return nil
 }
 
-// InstallInternal loads the packages of the workspace, and replaces each
-// internal package that the load gives. The caller must hold mu.Lock().
-func (w *Workspace) InstallInternal(ctx context.Context) error {
-	loaded, err := loader.Load(w.loaderConfig(ctx))
-	if err != nil {
-		return err
-	}
-	for importPath, pkg := range loaded {
+// InstallInternal replaces the internal packages with those of snapshot. The
+// caller must hold mu.Lock().
+func (w *Workspace) InstallInternal(snapshot *loader.Snapshot) {
+	w.snapshot = snapshot
+	w.internalPkgs = make(map[string]*Package, len(snapshot.Packages))
+	for importPath, pkg := range snapshot.Packages {
 		w.internalPkgs[importPath] = &Package{Package: pkg}
-	}
-	return nil
-}
-
-func (w *Workspace) loaderConfig(ctx context.Context) loader.Config {
-	return loader.Config{
-		Context: ctx,
-		RootDir: w.rootDir,
-		Fset:    w.fset,
-		Overlay: w.vfs.DirtyFilesOverlay(w.internalPkgs),
 	}
 }

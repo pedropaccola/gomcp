@@ -2,6 +2,7 @@ package loader
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"os"
@@ -22,6 +23,69 @@ type goListRun struct {
 
 	packages []*packages.Package
 	err      error
+}
+
+// listPackages lists the packages of the connected modules. One wrong go.mod
+// file stops go list for all the modules of a go.work file. Then listPackages
+// also lists each of these modules without the go.work file. The result has the
+// failed runs too. listPackages fails when each run fails, or when it cannot
+// read or parse the go.work file.
+func (s *Snapshot) listPackages(ctx context.Context, moduleDirs []string) ([]*goListRun, error) {
+	// A mode that needs compiled files makes the go command compile the
+	// packages. Without NeedEmbedFiles, go list does not report a go:embed
+	// pattern that matches no file.
+	const mode = packages.NeedName | packages.NeedFiles | packages.NeedImports | packages.NeedDeps | packages.NeedModule | packages.NeedForTest | packages.NeedEmbedFiles
+	runs, err := connectedModuleRuns(s.rootDir, moduleDirs)
+	if err != nil {
+		return nil, err
+	}
+	s.runGoList(ctx, mode, runs)
+	first := runs[0]
+	usesGoWork := first.goWork != "off"
+	if usesGoWork && first.err != nil {
+		var runsWithoutGoWork []*goListRun
+		for _, pattern := range first.patterns {
+			runsWithoutGoWork = append(runsWithoutGoWork, newModuleRun(filepath.Dir(pattern)))
+		}
+		s.runGoList(ctx, mode, runsWithoutGoWork)
+		runs = append(runs, runsWithoutGoWork...)
+	}
+	allFailed := !slices.ContainsFunc(runs, func(run *goListRun) bool { return run.err == nil })
+	if allFailed {
+		return nil, first.err
+	}
+	return runs, nil
+}
+
+// runGoList starts all of runs at the same time, and waits for them. An overlay
+// of go list cannot delete a file, so go list gets a file that no build selects
+// in its place.
+func (s *Snapshot) runGoList(ctx context.Context, mode packages.LoadMode, runs []*goListRun) {
+	overlay := maps.Clone(s.overlay)
+	for absPath, content := range overlay {
+		isDeleted := content == nil
+		if isDeleted {
+			overlay[absPath] = []byte("//go:build ignore\n\npackage deleted\n")
+		}
+	}
+	withTests := mode&packages.NeedForTest != 0
+	var running sync.WaitGroup
+	for _, run := range runs {
+		running.Go(func() {
+			run.packages, run.err = packages.Load(&packages.Config{
+				Mode:    mode,
+				Context: ctx,
+				Dir:     run.dir,
+				Env:     append(os.Environ(), "GOWORK="+run.goWork),
+				Tests:   withTests,
+				Overlay: overlay,
+			}, run.patterns...)
+			if hasOnlyFailurePackage(run.packages) {
+				run.err = run.packages[0].Errors[0]
+			}
+		})
+	}
+	running.Wait()
 }
 
 // connectedModuleRuns gives the runs of go list for the connected modules.
@@ -175,45 +239,6 @@ func joinPath(dir, filePath string) string {
 	return filepath.Join(dir, filePath)
 }
 
-// listPackages lists the packages of the connected modules, or the packages at
-// importPaths in each of these modules. One wrong go.mod file stops go list for
-// all the modules of a go.work file. Then listPackages also lists each of these
-// modules without the go.work file. The result has the failed runs too.
-// listPackages fails when each run fails, when the context is cancelled, or
-// when it cannot read or parse the go.work file.
-func listPackages(cfg Config, mode packages.LoadMode, moduleDirs []string, importPaths ...string) ([]*goListRun, error) {
-	runs, err := connectedModuleRuns(cfg.RootDir, moduleDirs)
-	if err != nil {
-		return nil, err
-	}
-	first := runs[0]
-	var runsWithoutGoWork []*goListRun
-	usesGoWork := first.goWork != "off"
-	if usesGoWork {
-		for _, pattern := range first.patterns {
-			runsWithoutGoWork = append(runsWithoutGoWork, newModuleRun(filepath.Dir(pattern)))
-		}
-	}
-	if len(importPaths) > 0 {
-		for _, run := range slices.Concat(runs, runsWithoutGoWork) {
-			run.patterns = importPaths
-		}
-	}
-	runGoList(cfg, mode, runs)
-	if first.err != nil {
-		runGoList(cfg, mode, runsWithoutGoWork)
-		runs = append(runs, runsWithoutGoWork...)
-	}
-	if err := cfg.Context.Err(); err != nil {
-		return nil, err
-	}
-	allFailed := !slices.ContainsFunc(runs, func(run *goListRun) bool { return run.err == nil })
-	if allFailed {
-		return nil, first.err
-	}
-	return runs, nil
-}
-
 // localReplacementDirs gives the folder of each local replace directive of
 // replaces. The file of the directives is in dir.
 func localReplacementDirs(dir string, replaces []*modfile.Replace) []string {
@@ -249,26 +274,4 @@ func readGoWork(dir string) (string, *modfile.WorkFile, error) {
 		return "", nil, fmt.Errorf("cannot parse the go.work file: %w. Tell the user.", err)
 	}
 	return goWorkPath, file, nil
-}
-
-// runGoList starts all of runs at the same time, and waits for them.
-func runGoList(cfg Config, mode packages.LoadMode, runs []*goListRun) {
-	withTests := mode&packages.NeedForTest != 0
-	var running sync.WaitGroup
-	for _, run := range runs {
-		running.Go(func() {
-			run.packages, run.err = packages.Load(&packages.Config{
-				Mode:    mode,
-				Context: cfg.Context,
-				Dir:     run.dir,
-				Env:     append(os.Environ(), "GOWORK="+run.goWork),
-				Tests:   withTests,
-				Overlay: cfg.Overlay,
-			}, run.patterns...)
-			if hasOnlyFailurePackage(run.packages) {
-				run.err = run.packages[0].Errors[0]
-			}
-		})
-	}
-	running.Wait()
 }

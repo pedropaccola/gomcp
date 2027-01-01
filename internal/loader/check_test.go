@@ -69,10 +69,14 @@ var _ string = a.InTest
 			archive: goMod + `
 -- m/b/b.go --
 package b
+
+type T struct{}
 -- m/b/export_test.go --
 package b
 
 const InTest = 1
+
+func (T) Method() {}
 -- m/a/a_test.go --
 package a
 
@@ -84,11 +88,12 @@ package c
 
 import "m/b"
 
-var _ = b.InTest
+var _, _ = b.InTest, b.T.Method
 `,
 			want: []string{
 				`type a/a_test.go:5:11: undefined: b.InTest`,
-				`type c/c_test.go:5:11: undefined: InTest (a _test.go file of m/b declares it, and only the tests of that package can use it)`,
+				`type c/c_test.go:5:14: undefined: b.InTest`,
+				`type c/c_test.go:5:26: undefined: Method (a _test.go file of m/b declares it, and only the tests of that package can use it)`,
 			},
 		},
 		{
@@ -405,21 +410,70 @@ var _ = )
 			archive: goMod + `
 -- m/a/a.go --
 package a
--- m/a/a_test.go --
-package a
 
-func InTest() {}
+func F() {}
 -- m/b/b_test.go --
 package b
 
 import . "m/a"
 
-func InTest() {}
+func F() {}
 `,
 			want: []string{
 				"type b/b_test.go:3:8: \"m/a\" imported and not used",
-				"type b/b_test.go:5:6: InTest already declared through dot-import of package a (\"m/a\")",
+				"type b/b_test.go:5:6: F already declared through dot-import of package a (\"m/a\")",
 			},
+		},
+		{
+			name: "a Test file with a method on a generic type hides its names from other packages",
+			archive: goMod + `
+-- m/a/a.go --
+package a
+
+type Box[T any] struct{}
+-- m/a/a_test.go --
+package a
+
+type Helper struct{}
+
+func (Box[T]) Method() {}
+-- m/b/b.go --
+package b
+
+import . "m/a"
+
+type Helper Box[int]
+`,
+		},
+		{
+			name: "a type from one of two packages with the same name",
+			archive: goMod + `
+-- m/a/a.go --
+package a
+
+import "m/b"
+
+var _ string = b.V
+-- m/b/b.go --
+package b
+
+import (
+	"m/x/same"
+	other "m/y/same"
+)
+
+var V same.T
+var _ other.T
+-- m/x/same/a.go --
+package same
+
+type T struct{}
+-- m/y/same/a.go --
+package same
+
+type T struct{}
+`,
+			want: []string{`type a/a.go:5:16: cannot use b.V (variable of struct type "m/x/same".T) as string value in variable declaration`},
 		},
 		{
 			name: "a package that go list does not find",
@@ -589,5 +643,5 @@ func errorLines(pkgs map[string]*Package, root string) []string {
 func loadArchive(tb testing.TB, archive string) (map[string]*Package, string) {
 	tb.Helper()
 	root := filepath.Join(writeArchive(tb, archive), "m")
-	return loadFolder(tb, root, nil), root
+	return loadFolder(tb, root).Packages, root
 }

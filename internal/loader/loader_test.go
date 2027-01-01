@@ -33,8 +33,7 @@ func TestLoadExternalGivesTheFilesOfTheBuild(t *testing.T) {
 		writeFile(t, filepath.Join(dir, "pkg", name), content)
 	}
 
-	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	pkgs, err := LoadExternal(cfg, "externaltest/pkg")
+	pkgs, err := loadFolder(t, dir).LoadExternal(context.Background(), "externaltest/pkg")
 	if err != nil {
 		t.Fatalf("LoadExternal: %v", err)
 	}
@@ -56,9 +55,9 @@ func TestLoadExternalGivesTheFilesOfTheBuild(t *testing.T) {
 	}
 }
 
-// TestLoadFiles checks which files a load gives. The overlay is an archive
-// too. When the load gives a file of the overlay, the source of that file is
-// the content in the overlay.
+// TestLoadFiles checks which files a load gives, and a recheck after it with
+// the overlay. The overlay is an archive too. When the recheck gives a file of
+// the overlay, the source of that file is the content in the overlay.
 func TestLoadFiles(t *testing.T) {
 	const goMod = "-- go.mod --\nmodule m\n\ngo 1.24\n"
 	for _, test := range []struct {
@@ -264,7 +263,7 @@ package b
 			for _, file := range txtar.Parse([]byte(test.overlay)).Files {
 				overlay[filepath.Join(root, file.Name)] = file.Data
 			}
-			pkgs := loadFolder(t, root, overlay)
+			pkgs := recheck(t, loadFolder(t, root), overlay).Packages
 			if got := fileLines(t, pkgs, root); !slices.Equal(got, test.want) {
 				t.Errorf("files:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(test.want, "\n"))
 			}
@@ -286,7 +285,7 @@ func TestLoadFollowsRootThatIsSymbolicLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"checked a/a.go: m/a in m", "unchecked b/b.go: m/b in m"}
-	if got := fileLines(t, loadFolder(t, root, nil), root); !slices.Equal(got, want) {
+	if got := fileLines(t, loadFolder(t, root).Packages, root); !slices.Equal(got, want) {
 		t.Errorf("files = %q, want %q", got, want)
 	}
 }
@@ -297,7 +296,7 @@ func TestLoadSkipsFileThatItCannotRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"checked a/a.go: m/a in m"}
-	if got := fileLines(t, loadFolder(t, root, nil), root); !slices.Equal(got, want) {
+	if got := fileLines(t, loadFolder(t, root).Packages, root); !slices.Equal(got, want) {
 		t.Errorf("files = %q, want %q", got, want)
 	}
 }
@@ -306,8 +305,8 @@ func TestParseFilesStopsWhenContextIsCancelled(t *testing.T) {
 	root := writeArchive(t, "-- a.go --\npackage a\n")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	cfg := Config{Context: ctx, RootDir: root, Fset: token.NewFileSet()}
-	if files := parseFiles(cfg, []string{filepath.Join(root, "a.go")}); len(files) != 0 {
+	s := &Snapshot{fileSet: token.NewFileSet()}
+	if files := s.parseFiles(ctx, []string{filepath.Join(root, "a.go")}, nil); len(files) != 0 {
 		t.Errorf("parseFiles gives %d files, want none", len(files))
 	}
 }
@@ -336,13 +335,23 @@ func fileLines(tb testing.TB, pkgs map[string]*Package, root string) []string {
 }
 
 // loadFolder loads the workspace with the root folder root.
-func loadFolder(tb testing.TB, root string, overlay map[string][]byte) map[string]*Package {
+func loadFolder(tb testing.TB, root string) *Snapshot {
 	tb.Helper()
-	pkgs, err := Load(Config{Context: context.Background(), RootDir: root, Fset: token.NewFileSet(), Overlay: overlay})
+	snapshot, err := Load(context.Background(), root)
 	if err != nil {
 		tb.Fatalf("Load: %v", err)
 	}
-	return pkgs
+	return snapshot
+}
+
+// recheck gives the snapshot of the workspace of s after changes.
+func recheck(tb testing.TB, s *Snapshot, changes map[string][]byte) *Snapshot {
+	tb.Helper()
+	next, err := s.Recheck(context.Background(), changes)
+	if err != nil {
+		tb.Fatalf("Recheck: %v", err)
+	}
+	return next
 }
 
 // writeArchive writes the files of a txtar archive to a new folder, and gives

@@ -2,7 +2,6 @@ package loader
 
 import (
 	"context"
-	"go/token"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -10,7 +9,8 @@ import (
 )
 
 // twoVersions has two modules that require different versions of x. The
-// dependency d uses the low one. Only the module b requires y.
+// dependency d uses the low one, and y uses the high one. Only the module b
+// requires y.
 const twoVersions = `
 -- w/go.mod --
 module m
@@ -53,8 +53,11 @@ package x
 type T struct{ High int }
 -- y/go.mod --
 module y
+require x v1.1.0
 -- y/y.go --
 package y
+import "x"
+var X x.T
 `
 
 func TestFindGoWork(t *testing.T) {
@@ -75,8 +78,7 @@ func TestFindGoWork(t *testing.T) {
 // refuses, because one go.mod file is wrong.
 func TestLoadExternalLooksInEachModule(t *testing.T) {
 	dir := writeArchive(t, twoVersions+"-- w/go.work --\ngo 1.24\nuse .\nuse ./b\nuse ./wrong\n-- w/wrong/go.mod --\nunknown\n")
-	cfg := Config{Context: context.Background(), RootDir: filepath.Join(dir, "w"), Fset: token.NewFileSet()}
-	pkgs, err := LoadExternal(cfg, "x", "y")
+	pkgs, err := loadFolder(t, filepath.Join(dir, "w")).LoadExternal(context.Background(), "x", "y")
 	if err != nil {
 		t.Fatalf("LoadExternal: %v", err)
 	}
@@ -272,6 +274,57 @@ func Make() thing.T { return thing.T{} }
 			wantErrors: []string{"type a.go:4:13: unknown field Low in struct literal of type x.T"},
 		},
 		{
+			name: "the highest version of a dependency that only other dependencies import",
+			archive: twoVersions + `
+-- w/a.go --
+package m
+import "d"
+var _ = d.X.Low
+-- w/b/b.go --
+package b
+import "y"
+var _ = y.X.High
+`,
+			wantFiles:  []string{"checked a.go: m in m", "checked b/b.go: b in b"},
+			wantErrors: []string{"type a.go:3:13: d.X.Low undefined (type x.T has no field or method Low)"},
+		},
+		{
+			name: "a dependency uses a name that only the published version of a workspace package has",
+			archive: `
+-- w/go.mod --
+module m
+replace b => ./b
+-- w/core/core.go --
+package core
+-- w/b/go.mod --
+module b
+require dep v0.0.0
+require m v0.0.0
+replace dep => ../../dep
+replace m => ../../published
+-- w/b/b.go --
+package b
+import "dep"
+import "m/core"
+var _ = dep.X
+var _ core.Gone
+-- dep/go.mod --
+module dep
+require m v0.0.0
+-- dep/dep.go --
+package dep
+import "m/core"
+var X core.Gone
+-- published/go.mod --
+module m
+-- published/core/core.go --
+package core
+type Gone struct{}
+`,
+			wantFiles:  []string{"checked b/b.go: b in b", "checked core/core.go: m/core in m"},
+			wantErrors: []string{"type b/b.go:5:12: undefined: core.Gone"},
+		},
+		{
 			name: "the version in the workspace serves a module that requires another one",
 			archive: `
 -- w/go.mod --
@@ -331,7 +384,7 @@ var B = a.A
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := filepath.Join(writeArchive(t, test.archive), "w")
-			pkgs := loadFolder(t, root, nil)
+			pkgs := loadFolder(t, root).Packages
 			if got := fileLines(t, pkgs, root); !slices.Equal(got, test.wantFiles) {
 				t.Errorf("files:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(test.wantFiles, "\n"))
 			}
