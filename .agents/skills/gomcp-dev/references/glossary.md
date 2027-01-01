@@ -19,7 +19,7 @@ give it after "In code:".
 | workspace | The Go packages below the workspace root, with their modules, in memory. In code: `Workspace`. | project, repository, store |
 | connected module | A module that a load type-checks: the module of the workspace root, or a module below the root that the active go.work file or a local replace directive connects, directly or through other modules. Each other module is readable, with no types. In code: `connectedModules`. | nested module, linked module |
 | target | The text that names a package, a file or a symbol to a tool. Its scope is the narrowest of the three that it names. In code: `Target`, `TargetScope`, `ParseTarget`. | address, path, id |
-| internal package | A package of the workspace: all the Go files of one folder. In code: a `Package` of `internalPkgs`. | local package |
+| internal package | A package of the workspace: all the Go files of one folder. In code: a `Package` of `internalPkgs`. In the loader, a `workspacePackage` is only a package that go list gives. | local package |
 | external package | A dependency, which the server loads at its first use and never changes. In code: a `Package` of `externalPkgs`, with `IsExternal`. | dependency package |
 | normal file | A Go file of a package that is not a `_test.go` file. | production file, source file |
 | Test file | A `_test.go` file with the package clause of the folder's package (`package foo`): `TestGoFiles` in go list. In code: `Test`; `test` starts an unexported name. | in-package test, internal test |
@@ -33,11 +33,13 @@ give it after "In code:".
 
 | Word | Meaning | Not |
 | --- | --- | --- |
-| load | One read of packages from the disk and the overlay. In code: `loader.Load`, `loader.LoadExternal`. | fetch, scan |
-| install | The step that puts the packages of a load into the workspace. In code: `InstallInternal`, `InstallExternal`. | register |
+| load | One read of packages from the disk and the overlay. In code: `loader.Load`, `LoadExternal`. | fetch, scan |
+| snapshot | The packages of the workspace after one load or recheck. It never changes. In code: `loader.Snapshot`. | package set, state |
+| recheck | The step that makes a new snapshot from an old one and changed files. It type-checks only the packages that the change can affect. In code: `Recheck`. | reload, narrow load |
+| install | The step that puts the packages of a snapshot or of a load into the workspace. In code: `InstallInternal`, `InstallExternal`. | register |
 | rebuild | A load and an install of the full workspace. The tool is `disk_reload`. In code: `Rebuild`. | bootstrap, refresh |
-| overlay | The content in memory that wins over the disk in a load. In code: `OverlayFS`. | vfs, buffer |
-| dirty | Said of a file with content in memory that is not on disk. In code: `MarkDirty`, `IsDirty`. | modified, unsaved |
+| overlay | The content in memory that wins over the disk in a load or a recheck. It also tells which files are deleted. In code: the field `overlay` of `Snapshot`. `OverlayFS` has only the targets of the dirty and the deleted files. | vfs, buffer |
+| dirty | Said of a file with content in memory that is not on disk. In code: `MarkDirty`, `DirtyPaths`. | modified, unsaved |
 | mutation | A change of the workspace by a write tool: a create, an edit, a move or a delete. | - |
 | flush | The write of each dirty file and each deletion to the disk. The tool is `disk_flush`. | save, sync |
 | finder | A tool that looks for symbols by a condition. In code: the `Find` methods. | search, scanner |

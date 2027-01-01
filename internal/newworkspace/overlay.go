@@ -5,8 +5,7 @@ import (
 )
 
 // OverlayFS has the absolute path and the target of each dirty file and of
-// each deleted file. It tells a load which content in memory wins over the
-// disk, and a flush what to write or delete.
+// each deleted file. It tells a flush what to write or delete.
 type OverlayFS struct {
 	dirty      map[string]Target
 	tombstoned map[string]Target

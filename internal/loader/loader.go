@@ -29,7 +29,7 @@ const (
 	DiagType  DiagKind = "type"
 )
 
-// DiagKind tells which step of a load finds a problem.
+// DiagKind tells which step of a load or a recheck finds a problem.
 type DiagKind string
 
 // Diagnostic is one problem of a package or of a file.
@@ -67,7 +67,7 @@ func (f *File) report(kind DiagKind, pos token.Pos, msg string) {
 
 // Package is one folder with Go files: a package of the workspace with all its
 // files, or a dependency with the files of its build. Nothing changes a
-// Package or its files after the load.
+// Package or its files after the load or the recheck that makes it.
 type Package struct {
 	ImportPath  string
 	ModulePath  string           // empty for the standard library
