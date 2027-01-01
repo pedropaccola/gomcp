@@ -1,16 +1,13 @@
 package loader
 
 import (
-	"context"
 	"fmt"
-	"go/token"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/packages"
-	"golang.org/x/tools/txtar"
 )
 
 // TestLoadErrors gives the errors of a module. A case for code that is correct
@@ -498,10 +495,14 @@ var B = a.Box[int]{}
 	if got := errorLines(result.LoadedPkgs, root); !slices.Equal(got, want) {
 		t.Errorf("errors = %q, want %q", got, want)
 	}
-	for _, name := range []string{"a_test.go", "x_test.go"} {
-		if result.AdhocFiles[filepath.Join(root, "a", name)] == nil {
-			t.Errorf("%s is not an adhoc file", name)
-		}
+	wantFiles := []string{
+		"adhoc a/a_test.go: m/a in m",
+		"adhoc a/x_test.go: m/a in m",
+		"checked a/a.go: m/a in m",
+		"checked b/b.go: m/b in m",
+	}
+	if got := fileLines(t, result, root); !slices.Equal(got, wantFiles) {
+		t.Errorf("files = %q, want %q", got, wantFiles)
 	}
 }
 
@@ -527,14 +528,6 @@ func errorLines(pkgs []*packages.Package, root string) []string {
 // its folder too. The module path is "m".
 func loadArchive(tb testing.TB, archive string) (Result, string) {
 	tb.Helper()
-	dir := tb.TempDir()
-	for _, file := range txtar.Parse([]byte(archive)).Files {
-		writeFile(tb, filepath.Join(dir, file.Name), string(file.Data))
-	}
-	root := filepath.Join(dir, "m")
-	result, err := Load(Config{Context: context.Background(), RootDir: root, Fset: token.NewFileSet()}, "./...")
-	if err != nil {
-		tb.Fatalf("Load: %v", err)
-	}
-	return result, root
+	root := filepath.Join(writeArchive(tb, archive), "m")
+	return loadFolder(tb, root, nil), root
 }

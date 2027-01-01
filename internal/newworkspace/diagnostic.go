@@ -1,7 +1,6 @@
 package newworkspace
 
 import (
-	"errors"
 	"go/scanner"
 	"strconv"
 	"strings"
@@ -80,22 +79,19 @@ func NewDiagnosticsFromPackageErrors(errs []packages.Error) (pkg []PackageDiagno
 	return pkg, files
 }
 
-// NewDiagnosticsFromParseErrors converts one file's own parse error
-// (usually a scanner.ErrorList), into its FileDiagnostic entries.
-func NewDiagnosticsFromParseErrors(err error) []FileDiagnostic {
-	if errList, ok := errors.AsType[scanner.ErrorList](err); ok {
-		diags := make([]FileDiagnostic, 0, len(errList))
-		for _, e := range errList {
-			diags = append(diags, FileDiagnostic{
-				Kind: DiagParse,
-				Msg:  e.Msg,
-				Line: e.Pos.Line,
-				Col:  e.Pos.Column,
-			})
-		}
-		return diags
+// NewDiagnosticsFromSyntaxErrors gives one FileDiagnostic for each syntax
+// error of a file.
+func NewDiagnosticsFromSyntaxErrors(syntaxErrors scanner.ErrorList) []FileDiagnostic {
+	var diags []FileDiagnostic
+	for _, e := range syntaxErrors {
+		diags = append(diags, FileDiagnostic{
+			Kind: DiagParse,
+			Msg:  e.Msg,
+			Line: e.Pos.Line,
+			Col:  e.Pos.Column,
+		})
 	}
-	return []FileDiagnostic{{Kind: DiagParse, Msg: err.Error()}}
+	return diags
 }
 
 // diagKindOf translates a packages.ErrorKind into our own DiagKind

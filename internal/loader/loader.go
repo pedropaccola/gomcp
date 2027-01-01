@@ -2,28 +2,33 @@ package loader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/tools/go/packages"
 )
 
-const (
-	ReasonModule  AdhocReason = "module"  // derived by walking up to the nearest go.mod
-	ReasonReplace AdhocReason = "replace" // derived from a go.mod/go.work replace directive
-	ReasonSibling AdhocReason = "sibling" // shares a directory with an already-compiled package
-)
-
-// AdhocReason tells how the loader found the import path of an adhoc file.
-type AdhocReason string
+// AdhocFolder is a folder that has adhoc files. FilePaths has their absolute
+// paths. ImportPath and ModulePath are empty when no go.mod file at or above
+// the folder has a module path.
+type AdhocFolder struct {
+	DirPath    string
+	ImportPath string
+	ModulePath string
+	FilePaths  []string
+}
 
 // Config is the input of Load and LoadExternal. RootDir is the folder
 // where go/packages runs. The load parses into Fset, and Overlay wins
@@ -39,326 +44,32 @@ type Config struct {
 // syntax tree.
 type File struct {
 	Syntax       *ast.File
+	Source       []byte
 	SyntaxErrors scanner.ErrorList
 }
 
-// FileMeta is one adhoc file's resolved identity.
-type FileMeta struct {
-	DirPath    string
-	ImportPath string
-	ModulePath string
-	Reason     AdhocReason
-}
-
-// Result is the output of Load and LoadExternal. LoadedPkgs and Src
-// always cover every file of the build, Src keyed by absPath.
+// Result is the output of Load and LoadExternal. Files has each parsed file,
+// by absolute path.
 // Load gives at most two packages for a folder: the package with its Test
 // files, and the XTest package. All the packages of one Load share one
 // *types.Package for each import path.
-// When Load leaves out the _test.go files of a package, they are adhoc
-// files and not in LoadedPkgs.
-// AdhocFiles/AdhocSrc cover every ignored, hidden, or orphaned .go file
-// Load additionally discovered, with AdhocMeta carrying each one's
-// resolved import path and how it was derived, and AdhocParseErrors one
-// entry per adhoc path that failed to parse cleanly (parser.ParseFile
-// still returns a best-effort partial AST for those, so a parse error is
-// never a reason a path is missing from AdhocFiles).
-// LoadExternal never populates any of the Adhoc* fields: a dependency's
-// own ignored/hidden files are never discovered or resolved.
+// Each file that Load parses and that is not in LoadedPkgs is an adhoc file.
+// LoadExternal gives no adhoc files.
 type Result struct {
-	LoadedPkgs       []*packages.Package
-	Src              map[string][]byte
-	AdhocFiles       map[string]*ast.File
-	AdhocMeta        map[string]FileMeta
-	AdhocSrc         map[string][]byte
-	AdhocParseErrors map[string]error
+	LoadedPkgs   []*packages.Package
+	Files        map[string]*File
+	AdhocFolders []AdhocFolder
 }
 
-// adhocResolver holds the transient state needed to discover every file
-// that is not type-checked, and to resolve each one's own import path.
-type adhocResolver struct {
-	cfg                     Config
-	alreadyResolvedFiles    map[string]bool            // absPath -> already type-checked
-	dirToCompiledDir        map[string]packageIdentity // compiled dir -> its package's identity
-	dirToModulePath         map[string]string          // dir containing a go.mod -> its module path
-	dirToReplacedModulePath map[string]string          // absolute replace-target dir -> the module path it replaces
-	candidateFiles          map[string]bool            // every .go file found that is not type-checked
-}
-
-// discover walks every directory patterns names, collecting every .go
-// file not already compiled and mapping every go.mod/go.work file found
-// along the way. cfg.Overlay is visited first, so a file open only in
-// overlay (not yet flushed to disk) is still found; the disk walk then
-// skips any path overlay already covered instead of visiting it twice.
-func (ar *adhocResolver) discover(patterns []string) error {
-	for absPath := range ar.cfg.Overlay {
-		if isSubpath(ar.cfg.RootDir, absPath) {
-			ar.visitFile(absPath)
-		}
-	}
-	for _, pattern := range patterns {
-		dir := strings.TrimSuffix(pattern, "/...")
-		dir = strings.TrimPrefix(dir, "./")
-		if dir == "." {
-			dir = ""
-		}
-		dir = filepath.Join(ar.cfg.RootDir, dir)
-
-		if strings.HasSuffix(pattern, "/...") {
-			if err := ar.walkRecursivePattern(dir); err != nil {
-				return err
-			}
-		} else {
-			if err := ar.walkDiscretePattern(dir); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// mapGoMod parses absPath's own go.mod, recording its module path and
-// any local replace directives. A missing or unparsable go.mod isn't
-// fatal to the load, it just leaves that directory unable to serve as
-// a module-path anchor for resolve's upward walk.
-func (ar *adhocResolver) mapGoMod(absPath string) {
-	content, err := os.ReadFile(absPath)
-	if err != nil {
-		return
-	}
-	f, err := modfile.Parse(absPath, content, nil)
-	if err != nil || f.Module == nil {
-		return
-	}
-	modDir := filepath.Dir(absPath)
-	ar.dirToModulePath[modDir] = f.Module.Mod.Path
-	for _, rep := range f.Replace {
-		if rep.New.Version != "" {
-			continue // replaced by another module, not a local directory
-		}
-		target := filepath.Clean(filepath.Join(modDir, rep.New.Path))
-		ar.dirToReplacedModulePath[target] = rep.Old.Path
-	}
-}
-
-// mapGoWork parses absPath's own go.work, recording its own local
-// replace directives and mapping every used module's own go.mod in turn.
-func (ar *adhocResolver) mapGoWork(absPath string) {
-	content, err := os.ReadFile(absPath)
-	if err != nil {
-		return
-	}
-	f, err := modfile.ParseWork(absPath, content, nil)
-	if err != nil {
-		return
-	}
-	workDir := filepath.Dir(absPath)
-	for _, rep := range f.Replace {
-		if rep.New.Version != "" {
-			continue
-		}
-		target := filepath.Clean(filepath.Join(workDir, rep.New.Path))
-		ar.dirToReplacedModulePath[target] = rep.Old.Path
-	}
-	for _, use := range f.Use {
-		useDir := filepath.Clean(filepath.Join(workDir, use.Path))
-		ar.mapGoMod(filepath.Join(useDir, "go.mod"))
-	}
-}
-
-// moduleImportPath walks up from dir to the nearest go.mod recorded in
-// dirToModulePath, joining dir's own relative position onto that
-// module's path.
-func (ar *adhocResolver) moduleImportPath(dir string) (packageIdentity, bool) {
-	for curr := dir; ; {
-		if modPath, ok := ar.dirToModulePath[curr]; ok {
-			rel, err := filepath.Rel(curr, dir)
-			if err != nil || rel == "." {
-				return packageIdentity{importPath: modPath, modulePath: modPath}, true
-			}
-			return packageIdentity{
-				importPath: path.Join(modPath, filepath.ToSlash(rel)),
-				modulePath: modPath,
-			}, true
-		}
-		parent := filepath.Dir(curr)
-		if parent == curr {
-			return packageIdentity{}, false
-		}
-		curr = parent
-	}
-}
-
-// replaceImportPath reports the import path a replace directive assigns
-// to dir, if dir is or is nested under some replace target directory.
-// The directive names a module, so dir's own relative position joins
-// onto it exactly as it does for the enclosing-go.mod walk.
-func (ar *adhocResolver) replaceImportPath(dir string) (packageIdentity, bool) {
-	for targetDir, modulePath := range ar.dirToReplacedModulePath {
-		if dir == targetDir {
-			return packageIdentity{importPath: modulePath, modulePath: modulePath}, true
-		}
-		if rel, err := filepath.Rel(targetDir, dir); err == nil && !strings.HasPrefix(rel, "..") {
-			return packageIdentity{
-				importPath: path.Join(modulePath, filepath.ToSlash(rel)),
-				modulePath: modulePath,
-			}, true
-		}
-	}
-	return packageIdentity{}, false
-}
-
-// resolve parses every discovered file independently. A parse failure
-// still keeps go/parser's own best-effort partial AST, not dropped,
-// alongside its own entry in the returned error map.
-func (ar *adhocResolver) resolve() (map[string]*ast.File, map[string][]byte, map[string]FileMeta, map[string]error, error) {
-	paths := make([]string, 0, len(ar.candidateFiles))
-	for absPath := range ar.candidateFiles {
-		paths = append(paths, absPath)
-	}
-	src, err := readFileSource(paths, ar.cfg.Overlay)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-
-	files := make(map[string]*ast.File, len(paths))
-	parseErrs := make(map[string]error)
-	meta := make(map[string]FileMeta, len(paths))
-	for absPath, content := range src {
-		astFile, err := parseFile(ar.cfg.Fset, absPath, content)
-		files[absPath] = astFile
-		if err != nil {
-			parseErrs[absPath] = err
-		}
-		meta[absPath] = ar.resolveImportPath(absPath)
-	}
-	return files, src, meta, parseErrs, nil
-}
-
-// resolveImportPath derives absPath's own directory's import path, in
-// priority order:
-//  1. sharing a directory with an already-compiled package,
-//  2. the vendor/ convention,
-//  3. a replace directive targeting its directory,
-//  4. the nearest enclosing go.mod's module path,
-//  5. finally, dir's own base name, if no enclosing go.mod was ever
-//     found — shouldn't happen for any file under RootDir.
-func (ar *adhocResolver) resolveImportPath(absPath string) FileMeta {
-	dir := filepath.Dir(absPath)
-	meta := FileMeta{DirPath: dir}
-
-	if identity, ok := ar.dirToCompiledDir[dir]; ok {
-		meta.ImportPath = identity.importPath
-		meta.ModulePath = identity.modulePath
-		meta.Reason = ReasonSibling
-		return meta
-	}
-	if identity, ok := ar.replaceImportPath(dir); ok {
-		meta.ImportPath = identity.importPath
-		meta.ModulePath = identity.modulePath
-		meta.Reason = ReasonReplace
-		return meta
-	}
-	meta.Reason = ReasonModule
-	if identity, ok := ar.moduleImportPath(dir); ok {
-		meta.ImportPath = identity.importPath
-		meta.ModulePath = identity.modulePath
-		return meta
-	}
-	meta.ImportPath = filepath.Base(dir)
-	return meta
-}
-
-// visitFile folds one discovered path into the adhocResolver's state: a
-// go.mod/go.work is parsed immediately for topology, a .go file not
-// already compiled is queued for adhoc resolution, everything else is
-// ignored.
-func (ar *adhocResolver) visitFile(absPath string) {
-	if isVendored(absPath) {
-		return
-	}
-	switch filepath.Base(absPath) {
-	case "go.mod":
-		ar.mapGoMod(absPath)
-		return
-	case "go.work":
-		ar.mapGoWork(absPath)
-		return
-	}
-	if strings.HasSuffix(absPath, ".go") && !ar.alreadyResolvedFiles[absPath] {
-		ar.candidateFiles[absPath] = true
-	}
-}
-
-// walkDiscretePattern visits dir's own entries only, one level, no
-// descent into subdirectories. A path already covered by cfg.Overlay is
-// skipped — discover's own overlay pass already visited it.
-func (ar *adhocResolver) walkDiscretePattern(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		absPath := filepath.Join(dir, e.Name())
-		if _, ok := ar.cfg.Overlay[absPath]; ok {
-			continue
-		}
-		ar.visitFile(absPath)
-	}
-	return nil
-}
-
-// walkRecursivePattern walks dir and every subdirectory, visiting each
-// .go, go.mod, and go.work file found. A path already covered by
-// cfg.Overlay is skipped — discover's own overlay pass already visited it.
-func (ar *adhocResolver) walkRecursivePattern(dir string) error {
-	return filepath.WalkDir(dir, func(absPath string, d os.DirEntry, err error) error {
-		if err != nil {
-			return filepath.SkipDir
-		}
-		select {
-		case <-ar.cfg.Context.Done():
-			return ar.cfg.Context.Err()
-		default:
-		}
-		if d.IsDir() {
-			if d.Name() == "vendor" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if _, ok := ar.cfg.Overlay[absPath]; ok {
-			return nil
-		}
-		ar.visitFile(absPath)
-		return nil
-	})
-}
-
-// packageIdentity is the pair of paths that locate a package: its own
-// import path, and the module containing it.
-type packageIdentity struct {
-	importPath string
-	modulePath string
-}
-
-// Load lists the packages that match patterns, and parses and type-checks
-// their files. The content of cfg.Overlay wins over the disk. A package
-// that uses cgo has its original files. Load does not fail for a package
-// with errors: its Errors has them.
-// Load additionally discovers every ignored, hidden, or orphaned .go
-// file under patterns' own directories, including entire directories
-// with no buildable Go source never reported by go/packages, parses
-// each file standalone, and resolves its import path via, in priority
-// order:
-// - sharing a directory with an already-compiled package
-// - the vendor/ convention
-// - a go.mod/go.work replace directive targeting its directory
-// - the nearest enclosing go.mod's module path.
-func Load(cfg Config, patterns ...string) (Result, error) {
+// Load reads and parses each Go file of the workspace one time, and
+// type-checks the files that the go command selects for a build or a test.
+// It ignores the files that parseWorkspace skips. The content of cfg.Overlay
+// wins over the disk. A package that uses cgo has its original files. Load does
+// not fail for a package with errors: its Errors has them.
+func Load(cfg Config) (Result, error) {
+	var files map[string]*File
+	var parsing sync.WaitGroup
+	parsing.Go(func() { files = parseWorkspace(cfg) }) // while go list runs
 	listed, err := packages.Load(&packages.Config{
 		// A mode that needs compiled files makes the go command compile the
 		// packages. Without NeedEmbedFiles, go list does not report a
@@ -368,38 +79,22 @@ func Load(cfg Config, patterns ...string) (Result, error) {
 		Dir:     cfg.RootDir,
 		Tests:   true,
 		Overlay: cfg.Overlay,
-	}, patterns...)
+	}, "./...")
+	parsing.Wait()
 	if err != nil {
 		return Result{}, fmt.Errorf("load failed: %w", err)
 	}
-
-	srcPkgs, src, err := checkPackages(cfg, listed)
+	checked, err := checkPackages(cfg, listed, files)
 	if err != nil {
 		return Result{}, err
 	}
-	result := Result{LoadedPkgs: srcPkgs, Src: src}
-
-	res := NewAdhocResolver(cfg, srcPkgs)
-	if err := res.discover(patterns); err != nil {
-		return Result{}, err
-	}
-	adhocFiles, adhocSrc, adhocMeta, adhocParseErrs, err := res.resolve()
-	if err != nil {
-		return Result{}, err
-	}
-	result.AdhocFiles = adhocFiles
-	result.AdhocSrc = adhocSrc
-	result.AdhocMeta = adhocMeta
-	result.AdhocParseErrors = adhocParseErrs
-	return result, nil
+	return Result{LoadedPkgs: checked, Files: files, AdhocFolders: adhocFolders(files, checked)}, nil
 }
 
 // LoadExternal loads the packages at importPaths as syntax: it makes no
 // type information and leaves out their tests. go/packages only lists
 // the packages. LoadExternal parses their GoFiles itself, so a package
 // that uses cgo has its original files, not the files that cgo makes.
-// A file with a syntax error keeps its partial syntax tree, and the
-// result does not report the error.
 func LoadExternal(cfg Config, importPaths ...string) (Result, error) {
 	srcPkgs, err := packages.Load(&packages.Config{
 		Mode:    packages.NeedName | packages.NeedFiles | packages.NeedModule,
@@ -411,94 +106,136 @@ func LoadExternal(cfg Config, importPaths ...string) (Result, error) {
 		return Result{}, fmt.Errorf("load failed: %w", err)
 	}
 
-	var paths []string
+	files := map[string]*File{}
 	for _, srcPkg := range srcPkgs {
-		paths = append(paths, srcPkg.GoFiles...)
-	}
-	src, err := readFileSource(paths, cfg.Overlay)
-	if err != nil {
-		return Result{}, err
-	}
-	for _, srcPkg := range srcPkgs {
-		for _, absPath := range srcPkg.GoFiles {
-			astFile, _ := parseFile(cfg.Fset, absPath, src[absPath])
-			srcPkg.Syntax = append(srcPkg.Syntax, astFile)
+		if err := parseMissingFiles(cfg, srcPkg, files); err != nil {
+			return Result{}, err
 		}
 	}
-	return Result{LoadedPkgs: srcPkgs, Src: src}, nil
+	return Result{LoadedPkgs: srcPkgs, Files: files}, nil
 }
 
-// NewAdhocResolver gives an adhocResolver that knows the files and the
-// folders of srcPkgs, so it does not look at them again.
-func NewAdhocResolver(cfg Config, srcPkgs []*packages.Package) *adhocResolver {
-	r := &adhocResolver{
-		cfg:                     cfg,
-		alreadyResolvedFiles:    make(map[string]bool),
-		dirToCompiledDir:        make(map[string]packageIdentity),
-		dirToModulePath:         make(map[string]string),
-		dirToReplacedModulePath: make(map[string]string),
-		candidateFiles:          make(map[string]bool),
-	}
-	for _, srcPkg := range srcPkgs {
-		for _, absPath := range srcPkg.GoFiles {
-			r.alreadyResolvedFiles[absPath] = true
-		}
-		importPath := srcPkg.PkgPath
-		if srcPkg.ForTest != "" {
-			importPath = srcPkg.ForTest
-		}
-		modulePath := ""
-		if srcPkg.Module != nil {
-			modulePath = srcPkg.Module.Path
-		}
-		r.dirToCompiledDir[srcPkg.Dir] = packageIdentity{importPath: importPath, modulePath: modulePath}
-	}
-	return r
-}
-
-// isSubpath reports whether target is base or a descendant of it.
-func isSubpath(base, target string) bool {
-	rel, err := filepath.Rel(base, target)
-	if err != nil {
-		return false
-	}
-	return !strings.HasPrefix(rel, "..")
-}
-
-// isVendored reports whether absPath lies under a vendor directory, at
-// any depth, matching what "./..." itself excludes.
-func isVendored(absPath string) bool {
-	for _, seg := range strings.Split(filepath.ToSlash(absPath), "/") {
-		if seg == "vendor" {
-			return true
+// adhocFolders gives the folders of the files that are not in checked.
+func adhocFolders(files map[string]*File, checked []*packages.Package) []AdhocFolder {
+	isChecked := map[string]bool{}
+	for _, pkg := range checked {
+		for _, absPath := range pkg.GoFiles {
+			isChecked[absPath] = true
 		}
 	}
-	return false
+	pathsByDir := map[string][]string{}
+	for absPath := range files {
+		if !isChecked[absPath] {
+			dirPath := filepath.Dir(absPath)
+			pathsByDir[dirPath] = append(pathsByDir[dirPath], absPath)
+		}
+	}
+	var folders []AdhocFolder
+	for dirPath, filePaths := range pathsByDir {
+		importPath, modulePath := resolveImportPath(dirPath)
+		folders = append(folders, AdhocFolder{DirPath: dirPath, ImportPath: importPath, ModulePath: modulePath, FilePaths: filePaths})
+	}
+	return folders
 }
 
-// parseFile parses src with its comments. A file with a syntax error
-// gives its partial syntax tree and an error with each syntax error.
-func parseFile(fset *token.FileSet, absPath string, src []byte) (*ast.File, error) {
-	return parser.ParseFile(fset, absPath, src, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
+// isAtOrBelow reports whether absPath is dirPath or is below it.
+func isAtOrBelow(absPath, dirPath string) bool {
+	relPath, err := filepath.Rel(dirPath, absPath)
+	return err == nil && filepath.IsLocal(relPath)
 }
 
-// readFileSource resolves each path's content, preferring overlay's content
-// over disk for any path already present there.
-func readFileSource(paths []string, overlay map[string][]byte) (map[string][]byte, error) {
-	src := make(map[string][]byte)
-	for _, path := range paths {
-		if _, ok := src[path]; ok {
+// parseFile reads and parses the file at absPath, with its comments. The
+// error tells that it cannot read the file.
+func parseFile(cfg Config, absPath string) (*File, error) {
+	src, inOverlay := cfg.Overlay[absPath]
+	if !inOverlay {
+		var err error
+		if src, err = os.ReadFile(absPath); err != nil {
+			return nil, fmt.Errorf("cannot read a Go file: %w", err)
+		}
+	}
+	astFile, err := parser.ParseFile(cfg.Fset, absPath, src, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
+	syntaxErrors, _ := errors.AsType[scanner.ErrorList](err) // the parser gives no other error for a source in memory
+	return &File{Syntax: astFile, Source: src, SyntaxErrors: syntaxErrors}, nil
+}
+
+// parseMissingFiles parses each of the GoFiles of pkg that is not in files,
+// and adds it to files.
+func parseMissingFiles(cfg Config, pkg *packages.Package, files map[string]*File) error {
+	for _, absPath := range pkg.GoFiles {
+		if files[absPath] != nil {
 			continue
 		}
-		if content, ok := overlay[path]; ok {
-			src[path] = content
-			continue
-		}
-		content, err := os.ReadFile(path)
+		file, err := parseFile(cfg, absPath)
 		if err != nil {
-			return nil, fmt.Errorf("reading %q: %w", path, err)
+			return err
 		}
-		src[path] = content
+		files[absPath] = file
 	}
-	return src, nil
+	return nil
+}
+
+// parseWorkspace parses each Go file below cfg.RootDir, also a file that only
+// the overlay has. It skips the vendor folders, and each file and folder whose
+// name starts with "." or "_". It also skips a file that it cannot read.
+func parseWorkspace(cfg Config) map[string]*File {
+	files := map[string]*File{}
+	parse := func(absPath string) {
+		isParsed := files[absPath] != nil
+		if isParsed || !strings.HasSuffix(absPath, ".go") {
+			return
+		}
+		if file, err := parseFile(cfg, absPath); err == nil {
+			files[absPath] = file
+		}
+	}
+	isSkipped := func(name string) bool {
+		return name == "vendor" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")
+	}
+
+	for absPath := range cfg.Overlay {
+		if !isAtOrBelow(absPath, cfg.RootDir) {
+			continue
+		}
+		relPath, _ := filepath.Rel(cfg.RootDir, absPath) // isAtOrBelow excludes the error
+		hasSkippedName := slices.ContainsFunc(strings.Split(filepath.ToSlash(relPath), "/"), isSkipped)
+		if !hasSkippedName {
+			parse(absPath)
+		}
+	}
+	// os.DirFS follows a root that is a symbolic link. filepath.WalkDir does not.
+	_ = fs.WalkDir(os.DirFS(cfg.RootDir), ".", func(relPath string, entry fs.DirEntry, err error) error {
+		isRoot := relPath == "."
+		switch {
+		case cfg.Context.Err() != nil:
+			return fs.SkipAll // the load fails
+		case err != nil:
+			return nil // a folder that it cannot read has no files
+		case !isRoot && isSkipped(entry.Name()):
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+		case !entry.IsDir():
+			parse(filepath.Join(cfg.RootDir, relPath))
+		}
+		return nil
+	})
+	return files
+}
+
+// resolveImportPath gives the import path of the folder dirPath, and the path
+// of its module. The nearest go.mod file at or above the folder that has a
+// module path gives both. They are empty when there is no such file.
+func resolveImportPath(dirPath string) (importPath, modulePath string) {
+	for moduleDir := dirPath; ; moduleDir = filepath.Dir(moduleDir) {
+		content, _ := os.ReadFile(filepath.Join(moduleDir, "go.mod")) // no file gives no module path
+		if modulePath := modfile.ModulePath(content); modulePath != "" {
+			relPath := strings.TrimPrefix(dirPath, moduleDir)
+			return path.Join(modulePath, filepath.ToSlash(relPath)), modulePath
+		}
+		isFileSystemRoot := moduleDir == filepath.Dir(moduleDir)
+		if isFileSystemRoot {
+			return "", ""
+		}
+	}
 }

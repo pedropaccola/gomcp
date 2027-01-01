@@ -8,8 +8,6 @@ import (
 	"go/types"
 	"path/filepath"
 	"strings"
-
-	"github.com/pedropaccola/gomcp/internal/loader"
 )
 
 var (
@@ -514,8 +512,7 @@ func (sk SymbolKind) String() string {
 
 // Syntax is the parsed content of one source file. The file belongs to
 // a type-checked PackageVariant, to an ExternalPackage, which has syntax
-// only, or to no build. In the last case it is an adhoc file, and Reason
-// tells how the loader found its import path.
+// only, or to no build. In the last case it is an adhoc file.
 type Syntax struct {
 	Name    string // bar.go
 	AbsPath string // /abs/path/to/foo/bar.go
@@ -525,8 +522,7 @@ type Syntax struct {
 	TypesInfo   *types.Info // nil when this file was never type-checked
 	BuildTags   []string    // Extracted build directives (e.g. "//go:build ignore")
 	Source      []byte
-	Diagnostics []FileDiagnostic   // This file's own parse and type errors
-	Reason      loader.AdhocReason // "" for a compiled file; set only for adhoc
+	Diagnostics []FileDiagnostic // This file's own parse and type errors
 }
 
 func (fn *Syntax) isGenerated() bool { return ast.IsGenerated(fn.Ast) }

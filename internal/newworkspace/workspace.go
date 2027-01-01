@@ -278,7 +278,7 @@ func (w *Workspace) Rebuild(ctx context.Context) ([]string, error) {
 	marked := w.vfs.MarkedTargets()
 
 	fresh := NewWorkspace(w.rootDir)
-	if err := fresh.InstallInternal(ctx, "./..."); err != nil {
+	if err := fresh.InstallInternal(ctx); err != nil {
 		return nil, err
 	}
 

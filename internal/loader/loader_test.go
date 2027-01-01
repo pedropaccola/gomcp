@@ -2,11 +2,15 @@ package loader
 
 import (
 	"context"
+	"fmt"
 	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"golang.org/x/tools/txtar"
 )
 
 // TestLoadExternalGivesTheFilesOfTheBuild loads a package with each kind
@@ -37,12 +41,15 @@ func TestLoadExternalGivesTheFilesOfTheBuild(t *testing.T) {
 		t.Fatalf("LoadedPkgs = %v, want one package", result.LoadedPkgs)
 	}
 	var got []string
-	for _, astFile := range result.LoadedPkgs[0].Syntax {
-		absPath := cfg.Fset.File(astFile.FileStart).Name()
+	for _, absPath := range result.LoadedPkgs[0].GoFiles {
 		name := filepath.Base(absPath)
 		got = append(got, name)
-		if src := string(result.Src[absPath]); src != contents[name] {
-			t.Errorf("Src of %s = %q, want %q", name, src, contents[name])
+		file := result.Files[absPath]
+		if file == nil || len(file.Syntax.Decls) == 0 {
+			t.Fatalf("%s has no syntax", name)
+		}
+		if src := string(file.Source); src != contents[name] {
+			t.Errorf("source of %s = %q, want %q", name, src, contents[name])
 		}
 	}
 	slices.Sort(got)
@@ -51,227 +58,271 @@ func TestLoadExternalGivesTheFilesOfTheBuild(t *testing.T) {
 	}
 }
 
-func TestLoadIgnoredFilePrefersOverlay(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "go.mod"), "module overlaytest\n\ngo 1.23\n")
-	writeFile(t, filepath.Join(dir, "pkg", "normal.go"), "package pkg\n\nconst Normal = 1\n")
-	absPath := filepath.Join(dir, "pkg", "windows_only.go")
-	writeFile(t, absPath, "//go:build windows\n\npackage pkg\n\nconst WindowsOnly = 2\n")
-	dirty := []byte("//go:build windows\n\npackage pkg\n\nconst WindowsOnly = 999\n")
+// TestLoadFiles checks which files a load gives. The overlay is an archive
+// too. When the load gives a file of the overlay, the source of that file is
+// the content in the overlay.
+func TestLoadFiles(t *testing.T) {
+	const goMod = "-- go.mod --\nmodule m\n\ngo 1.24\n"
+	for _, test := range []struct {
+		name, archive, overlay string
+		root                   string // below the folder of the archive
+		want                   []string
+	}{
+		{
+			name: "files that the build excludes",
+			archive: goMod + `
+-- a/normal.go --
+package a
+-- a/other_system.go --
+//go:build !linux && linux
 
-	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet(), Overlay: map[string][]byte{absPath: dirty}}
-	result, err := Load(cfg, "./...")
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if got := string(result.AdhocSrc[absPath]); got != string(dirty) {
-		t.Errorf("AdhocSrc[windows_only.go] = %q, want overlay content %q", got, dirty)
-	}
-}
+package a
+-- a/generator.go --
+//go:build ignore
 
-// TestLoadNonRecursivePattern confirms a pattern without "/..." scopes
-// discovery to that one directory, not its subdirectories.
-func TestLoadNonRecursivePattern(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "go.mod"), "module norecursetest\n\ngo 1.23\n")
-	nested := filepath.Join(dir, "pkg", "sub", "orphan.go")
-	writeFile(t, nested, "//go:build ignore\n\npackage sub\n\nfunc Orphan() {}\n")
+package main
+-- only/excluded.go --
+//go:build ignore
 
-	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := Load(cfg, "./pkg")
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if _, ok := result.AdhocMeta[nested]; ok {
-		t.Error("pkg/sub/orphan.go resolved by a non-recursive \"./pkg\" pattern, want out of scope")
-	}
-}
+package only
+-- testdata/t.go --
+package testdata
+`,
+			want: []string{
+				"adhoc a/generator.go: m/a in m",
+				"adhoc a/other_system.go: m/a in m",
+				"adhoc only/excluded.go: m/only in m",
+				"adhoc testdata/t.go: m/testdata in m",
+				"checked a/normal.go: m/a in m",
+			},
+		},
+		{
+			name: "names that the go command ignores",
+			archive: goMod + `
+-- a/a.go --
+package a
+-- a/.hidden.go --
+package a
+-- a/_underscore.go --
+package a
+-- .hidden/a.go --
+package hidden
+-- _underscore/a.go --
+package underscore
+-- vendor/v/v.go --
+package v
+-- a/vendor/v/v.go --
+package v
+`,
+			overlay: `
+-- a/_new.go --
+package a
+-- .hidden/new.go --
+package hidden
+-- a/vendor/v/new.go --
+package v
+-- ../outside.go --
+package outside
+`,
+			want: []string{"checked a/a.go: m/a in m"},
+		},
+		{
+			name: "the overlay wins over the disk",
+			archive: goMod + `
+-- a/changed.go --
+package a
+-- a/excluded.go --
+//go:build ignore
 
-// TestLoadOrphanAdhocDirectory covers the case go/packages can never
-// report on its own: a directory with zero buildable Go source, so it
-// never becomes a *packages.Package at all. Its only file must still be
-// discovered and resolved, falling all the way to the last-resort
-// upward walk to the enclosing go.mod.
-func TestLoadOrphanAdhocDirectory(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "go.mod"), "module orphantest\n\ngo 1.23\n")
-	absPath := filepath.Join(dir, "scratch", "scratch.go")
-	writeFile(t, absPath, "//go:build ignore\n\npackage scratch\n\nfunc Scratch() {}\n")
+package a
 
-	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := Load(cfg, "./...")
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	meta, ok := result.AdhocMeta[absPath]
-	if !ok {
-		t.Fatal("scratch.go never resolved: directory has no buildable Go source, so go/packages never reports it")
-	}
-	if meta.ImportPath != "orphantest/scratch" || meta.Reason != ReasonModule {
-		t.Errorf("meta = %+v, want ImportPath=orphantest/scratch Reason=module", meta)
-	}
-	if meta.ModulePath != "orphantest" {
-		t.Errorf("meta.ModulePath = %q, want orphantest", meta.ModulePath)
-	}
-}
+const OnDisk = 1
+-- a/turned_off.go --
+package a
+-- a/turned_on.go --
+//go:build ignore
 
-// TestLoadOverlayActivatesFileNoDoubleCount confirms the reverse: a file
-// excluded on disk whose overlay content removes the exclusion must be
-// treated as a real compiled file, not double-counted as adhoc too.
-func TestLoadOverlayActivatesFileNoDoubleCount(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "go.mod"), "module overlaytoggletest2\n\ngo 1.23\n")
-	writeFile(t, filepath.Join(dir, "pkg", "normal.go"), "package pkg\n\nconst Normal = 1\n")
-	wasIgnoredPath := filepath.Join(dir, "pkg", "was_ignored.go")
-	writeFile(t, wasIgnoredPath, "//go:build ignore\n\npackage pkg\n\nconst WasIgnored = 2\n")
-	overlay := map[string][]byte{wasIgnoredPath: []byte("package pkg\n\nconst WasIgnored = 999\n")}
+package a
+`,
+			overlay: `
+-- a/changed.go --
+package a
 
-	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet(), Overlay: overlay}
-	result, err := Load(cfg, "./...")
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if _, ok := result.Src[wasIgnoredPath]; !ok {
-		t.Error("was_ignored.go missing from Src: overlay removed its //go:build ignore, should now compile normally")
-	}
-	if _, ok := result.AdhocMeta[wasIgnoredPath]; ok {
-		t.Error("was_ignored.go also resolved as adhoc: double-counted alongside its real compiled entry")
-	}
-}
+const InOverlay = 1
+-- a/excluded.go --
+//go:build ignore
 
-// TestLoadOverlayExcludesFileAdhoc confirms adhoc discovery follows
-// go/packages' own overlay-aware build-constraint evaluation, not disk
-// content: a normal on-disk file whose overlay content adds
-// "//go:build ignore" must drop out of the compiled set and resolve as
-// adhoc instead, using the overlay's own content.
-func TestLoadOverlayExcludesFileAdhoc(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "go.mod"), "module overlaytoggletest\n\ngo 1.23\n")
-	writeFile(t, filepath.Join(dir, "pkg", "normal.go"), "package pkg\n\nconst Normal = 1\n")
-	maybePath := filepath.Join(dir, "pkg", "maybe.go")
-	writeFile(t, maybePath, "package pkg\n\nconst Maybe = 2\n")
-	overlay := map[string][]byte{maybePath: []byte("//go:build ignore\n\npackage pkg\n\nconst Maybe = 999\n")}
+package a
 
-	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet(), Overlay: overlay}
-	result, err := Load(cfg, "./...")
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if _, ok := result.Src[maybePath]; ok {
-		t.Error("maybe.go still in Src: overlay's //go:build ignore should have excluded it from the compiled set")
-	}
-	meta, ok := result.AdhocMeta[maybePath]
-	if !ok {
-		t.Fatal("maybe.go never resolved as adhoc")
-	}
-	if meta.ImportPath != "overlaytoggletest/pkg" || meta.Reason != ReasonSibling {
-		t.Errorf("meta = %+v, want ImportPath=overlaytoggletest/pkg Reason=sibling", meta)
-	}
-	if got := string(result.AdhocSrc[maybePath]); got != string(overlay[maybePath]) {
-		t.Errorf("AdhocSrc = %q, want overlay content %q", got, overlay[maybePath])
-	}
-}
+const InOverlay = 2
+-- a/turned_off.go --
+//go:build ignore
 
-func TestLoadReplaceDirective(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "go.mod"), "module replacetest\n\ngo 1.23\n\nreplace local/thing => ./thing\n")
-	absPath := filepath.Join(dir, "thing", "orphan.go")
-	writeFile(t, absPath, "//go:build ignore\n\npackage thing\n\nfunc Orphan() {}\n")
+package a
+-- a/turned_on.go --
+package a
+-- a/new.go --
+package a
+-- b/new.go --
+package b
+-- c/new_excluded.go --
+//go:build ignore
 
-	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := Load(cfg, "./...")
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	meta, ok := result.AdhocMeta[absPath]
-	if !ok {
-		t.Fatal("thing/orphan.go never resolved")
-	}
-	if meta.ImportPath != "local/thing" || meta.Reason != ReasonReplace {
-		t.Errorf("meta = %+v, want ImportPath=local/thing Reason=replace", meta)
-	}
-	if meta.ModulePath != "local/thing" {
-		t.Errorf("meta.ModulePath = %q, want local/thing", meta.ModulePath)
-	}
-}
+package c
+`,
+			want: []string{
+				"adhoc a/excluded.go: m/a in m",
+				"adhoc a/turned_off.go: m/a in m",
+				"adhoc c/new_excluded.go: m/c in m",
+				"checked a/changed.go: m/a in m",
+				"checked a/new.go: m/a in m",
+				"checked a/turned_on.go: m/a in m",
+				"checked b/new.go: m/b in m",
+			},
+		},
+		{
+			name: "a nested module, and a go.mod file with no module path",
+			archive: goMod + `
+-- a.go --
+package m
+-- nested/go.mod --
+module example.com/nested
 
-// TestLoadResolvesIgnoredFiles covers every excluded-file shape Load
-// must discover and parse: GOOS-only, GOARCH-only, an explicit
-// custom-tag exclusion with a mismatched package name, a contradictory
-// constraint, and dot-/underscore-prefixed files the go command
-// excludes unconditionally. All resolve the same way: a standalone
-// parse, sharing pkgDir's own sibling import path.
-func TestLoadResolvesIgnoredFiles(t *testing.T) {
-	dir := t.TempDir()
-	pkgDir := filepath.Join(dir, "pkg")
-	writeFile(t, filepath.Join(dir, "go.mod"), "module ignoretest\n\ngo 1.23\n")
-	writeFile(t, filepath.Join(pkgDir, "normal.go"), "package pkg\n\nconst Normal = 1\n")
-	writeFile(t, filepath.Join(pkgDir, "windows_only.go"), "//go:build windows\n\npackage pkg\n\nconst WindowsOnly = 2\n")
-	writeFile(t, filepath.Join(pkgDir, "arm64_only.go"), "//go:build arm64\n\npackage pkg\n\nconst Arm64Only = 3\n")
-	writeFile(t, filepath.Join(pkgDir, "gen.go"), "//go:build ignore\n\npackage main\n\nfunc main() {}\n")
-	writeFile(t, filepath.Join(pkgDir, "impossible.go"), "//go:build linux && !linux\n\npackage pkg\n\nconst Impossible = 6\n")
-	writeFile(t, filepath.Join(pkgDir, ".hidden.go"), "package pkg\n\nconst Hidden = 7\n")
-	writeFile(t, filepath.Join(pkgDir, "_underscore.go"), "package pkg\n\nconst Underscore = 8\n")
+go 1.24
+-- nested/n.go --
+package nested
+-- nested/b/b.go --
+package b
+-- empty/go.mod --
+-- empty/c/c.go --
+package c
+`,
+			want: []string{
+				"adhoc empty/c/c.go: m/empty/c in m",
+				"adhoc nested/b/b.go: example.com/nested/b in example.com/nested",
+				"adhoc nested/n.go: example.com/nested in example.com/nested",
+				"checked a.go: m in m",
+			},
+		},
+		{
+			name: "a root below the module root",
+			archive: goMod + `
+-- outside/outside.go --
+package outside
+-- sub/a/a.go --
+package a
+-- sub/b/excluded.go --
+//go:build ignore
 
-	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := Load(cfg, "./...")
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-
-	wantPkgName := map[string]string{
-		"windows_only.go": "pkg",
-		"arm64_only.go":   "pkg",
-		"gen.go":          "main",
-		"impossible.go":   "pkg",
-		".hidden.go":      "pkg",
-		"_underscore.go":  "pkg",
-	}
-	for name, wantName := range wantPkgName {
-		t.Run(name, func(t *testing.T) {
-			absPath := filepath.Join(pkgDir, name)
-			f, ok := result.AdhocFiles[absPath]
-			if !ok || f == nil {
-				t.Fatal("never parsed")
+package b
+`,
+			root: "sub",
+			want: []string{
+				"adhoc b/excluded.go: m/sub/b in m",
+				"checked a/a.go: m/sub/a in m",
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := filepath.Join(writeArchive(t, test.archive), test.root)
+			overlay := map[string][]byte{}
+			for _, file := range txtar.Parse([]byte(test.overlay)).Files {
+				overlay[filepath.Join(root, file.Name)] = file.Data
 			}
-			if f.Name.Name != wantName {
-				t.Errorf("package name = %q, want %q", f.Name.Name, wantName)
+			result := loadFolder(t, root, overlay)
+			if got := fileLines(t, result, root); !slices.Equal(got, test.want) {
+				t.Errorf("files:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(test.want, "\n"))
 			}
-			meta, ok := result.AdhocMeta[absPath]
-			if !ok {
-				t.Fatal("no FileMeta")
-			}
-			if meta.ImportPath != "ignoretest/pkg" || meta.Reason != ReasonSibling {
-				t.Errorf("meta = %+v, want ImportPath=ignoretest/pkg Reason=sibling", meta)
-			}
-			if meta.ModulePath != "ignoretest" {
-				t.Errorf("meta.ModulePath = %q, want ignoretest", meta.ModulePath)
+			for absPath, content := range overlay {
+				if file := result.Files[absPath]; file != nil && string(file.Source) != string(content) {
+					t.Errorf("source of %s = %q, want the overlay content %q", absPath, file.Source, content)
+				}
 			}
 		})
 	}
 }
 
-// TestLoadSkipsVendoredFiles pins that vendored code never enters the
-// workspace as adhoc source. It is a dependency, reached on demand as
-// an external package; "./..." excludes it and so does discovery.
-func TestLoadSkipsVendoredFiles(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "go.mod"), "module vendortest\n\ngo 1.23\n")
-	writeFile(t, filepath.Join(dir, "pkg", "normal.go"), "package pkg\n\nconst Normal = 1\n")
-	absPath := filepath.Join(dir, "vendor", "example.com", "foo", "bar.go")
-	writeFile(t, absPath, "//go:build ignore\n\npackage foo\n\nfunc Bar() {}\n")
+func TestLoadFollowsRootThatIsSymbolicLink(t *testing.T) {
+	dir := writeArchive(t, "-- m/go.mod --\nmodule m\n\ngo 1.24\n-- m/a/a.go --\npackage a\n-- m/b/b.go --\n//go:build ignore\n\npackage b\n")
+	root := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "m"), root); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"adhoc b/b.go: m/b in m", "checked a/a.go: m/a in m"}
+	if got := fileLines(t, loadFolder(t, root, nil), root); !slices.Equal(got, want) {
+		t.Errorf("files = %q, want %q", got, want)
+	}
+}
 
-	cfg := Config{Context: context.Background(), RootDir: dir, Fset: token.NewFileSet()}
-	result, err := Load(cfg, "./...")
+func TestLoadSkipsFileThatItCannotRead(t *testing.T) {
+	root := writeArchive(t, "-- go.mod --\nmodule m\n\ngo 1.24\n-- a/a.go --\npackage a\n")
+	if err := os.Symlink(filepath.Join(root, "nothing"), filepath.Join(root, "a", "link.go")); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"checked a/a.go: m/a in m"}
+	if got := fileLines(t, loadFolder(t, root, nil), root); !slices.Equal(got, want) {
+		t.Errorf("files = %q, want %q", got, want)
+	}
+}
+
+func TestParseWorkspaceStopsWhenContextIsCancelled(t *testing.T) {
+	root := writeArchive(t, "-- a.go --\npackage a\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if files := parseWorkspace(Config{Context: ctx, RootDir: root, Fset: token.NewFileSet()}); len(files) != 0 {
+		t.Errorf("parseWorkspace gives %d files, want none", len(files))
+	}
+}
+
+// fileLines gives one sorted line for each file of a load: its path below root,
+// and the import path and the module path of its folder. The line of an adhoc
+// file starts with "adhoc".
+func fileLines(tb testing.TB, result Result, root string) []string {
+	tb.Helper()
+	var lines []string
+	add := func(kind, absPath, importPath, modulePath string) {
+		relPath, err := filepath.Rel(root, absPath)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		if result.Files[absPath] == nil {
+			tb.Errorf("Files does not have %s", relPath)
+		}
+		lines = append(lines, fmt.Sprintf("%s %s: %s in %s", kind, filepath.ToSlash(relPath), importPath, modulePath))
+	}
+	for _, pkg := range result.LoadedPkgs {
+		for _, absPath := range pkg.GoFiles {
+			add("checked", absPath, pkg.PkgPath, pkg.Module.Path)
+		}
+	}
+	for _, folder := range result.AdhocFolders {
+		for _, absPath := range folder.FilePaths {
+			add("adhoc", absPath, folder.ImportPath, folder.ModulePath)
+		}
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+// loadFolder loads the workspace with the root folder root.
+func loadFolder(tb testing.TB, root string, overlay map[string][]byte) Result {
+	tb.Helper()
+	result, err := Load(Config{Context: context.Background(), RootDir: root, Fset: token.NewFileSet(), Overlay: overlay})
 	if err != nil {
-		t.Fatalf("Load: %v", err)
+		tb.Fatalf("Load: %v", err)
 	}
-	if _, ok := result.AdhocMeta[absPath]; ok {
-		t.Error("vendor/example.com/foo/bar.go was discovered, want excluded")
+	return result
+}
+
+// writeArchive writes the files of a txtar archive to a new folder, and gives
+// the folder.
+func writeArchive(tb testing.TB, archive string) string {
+	tb.Helper()
+	dir := tb.TempDir()
+	for _, file := range txtar.Parse([]byte(archive)).Files {
+		writeFile(tb, filepath.Join(dir, file.Name), string(file.Data))
 	}
-	if _, ok := result.AdhocFiles[absPath]; ok {
-		t.Error("vendor/example.com/foo/bar.go was parsed, want excluded")
-	}
+	return dir
 }
 
 func writeFile(tb testing.TB, path, content string) {

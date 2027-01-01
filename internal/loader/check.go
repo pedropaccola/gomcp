@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/scanner"
 	"go/token"
 	"go/types"
 	"maps"
@@ -430,26 +429,24 @@ func canHaveBodiesOutsideGo(file *ast.File) bool {
 // checkPackages type-checks the packages of listed, which has only the
 // metadata of go list. It adds their syntax, types and errors. It gives one
 // package for the normal files and the Test files of a folder, and one for the
-// XTest files. It also gives the source of each file.
-func checkPackages(cfg Config, listed []*packages.Package) ([]*packages.Package, map[string][]byte, error) {
+// XTest files. It takes the syntax from files, and adds to files each listed
+// file that is not there, for example a file that is new on disk since the walk.
+func checkPackages(cfg Config, listed []*packages.Package, files map[string]*File) ([]*packages.Package, error) {
 	c := &workspaceCheck{
 		cfg:                   cfg,
+		files:                 files,
 		workspaceByImportPath: groupByImportPath(listed),
 		exportDataTypes:       map[string]*types.Package{},
 	}
-	var paths []string
 	for _, p := range c.workspaceByImportPath {
 		for _, pkg := range p.withXTest() {
-			paths = append(paths, pkg.listed.GoFiles...)
+			if err := parseMissingFiles(cfg, pkg.listed, files); err != nil {
+				return nil, err
+			}
 		}
 	}
-	src, err := readFileSource(paths, cfg.Overlay)
-	if err != nil {
-		return nil, nil, err
-	}
-	c.files = parseFiles(cfg.Fset, src)
 	if err := c.listExportFiles(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	// The order of the check decides which package of an import cycle has the
@@ -470,7 +467,7 @@ func checkPackages(cfg Config, listed []*packages.Package) ([]*packages.Package,
 			checked = append(checked, pkg.listed)
 		}
 	}
-	return checked, src, nil
+	return checked, nil
 }
 
 // directiveArgs gives the first argument of each directive of file with this
@@ -615,17 +612,6 @@ func maybeGenericTypeWithTestMethod(normal, tests []*File) string {
 		}
 	}
 	return firstTypeWithMethod(mayBeGeneric, tests)
-}
-
-// parseFiles gives the parsed file of each source, by absolute path.
-func parseFiles(fset *token.FileSet, src map[string][]byte) map[string]*File {
-	files := map[string]*File{}
-	for absPath, source := range src {
-		syntax, err := parseFile(fset, absPath, source)
-		syntaxErrors, _ := errors.AsType[scanner.ErrorList](err) // the parser gives no other error for a source in memory
-		files[absPath] = &File{Syntax: syntax, SyntaxErrors: syntaxErrors}
-	}
-	return files
 }
 
 // receiverTypeName gives the name of the receiver type of method, or "" in code
