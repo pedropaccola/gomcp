@@ -1,15 +1,19 @@
 package newmodel
 
-type TargetEntry struct {
-	Target string `json:"target"`
-}
-
-type TargetEntries struct {
-	Targets []string `json:"targets"`
-}
-
-type PackageEntryShort struct {
+// DiagnosticEntry is one problem located at a target: a package, file,
+// or symbol. Resolved from its stored position. Carries no position of
+// its own: the target names the declaration to fix.
+type DiagnosticEntry struct {
 	TargetEntry
+	DiagKind string `json:"diag_kind"`
+	Message  string `json:"message"`
+}
+
+type FileEntry struct {
+	FileEntryShort
+	Docs       string   `json:"docs,omitzero"`
+	Directives []string `json:"directives,omitempty"`
+	Error      string   `json:"error,omitzero"`
 }
 
 type FileEntryShort struct {
@@ -18,9 +22,13 @@ type FileEntryShort struct {
 	TypeChecked bool   `json:"type_checked"`
 }
 
-type FileEntry struct {
-	FileEntryShort
-	Docs       string   `json:"docs,omitzero"`
+type PackageEntryShort struct {
+	TargetEntry
+}
+
+type SymbolEntry struct {
+	SymbolEntryShort
+	Source     string   `json:"source,omitzero"`
 	Directives []string `json:"directives,omitempty"`
 	Error      string   `json:"error,omitzero"`
 }
@@ -31,18 +39,10 @@ type SymbolEntryShort struct {
 	SymbolSignature string `json:"symbol_signature"`
 }
 
-type SymbolEntry struct {
-	SymbolEntryShort
-	Source     string   `json:"source,omitzero"`
-	Directives []string `json:"directives,omitempty"`
-	Error      string   `json:"error,omitzero"`
+type TargetEntries struct {
+	Targets []string `json:"targets"`
 }
 
-// DiagnosticEntry is one problem located at a target: a package, file,
-// or symbol. Resolved from its stored position. Carries no position of
-// its own: the target names the declaration to fix.
-type DiagnosticEntry struct {
-	TargetEntry
-	DiagKind string `json:"diag_kind"`
-	Message  string `json:"message"`
+type TargetEntry struct {
+	Target string `json:"target"`
 }

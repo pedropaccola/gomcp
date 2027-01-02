@@ -10,15 +10,6 @@ type DependencyGraph struct {
 	importPathToDir map[string]string          // import path -> providing dir (always a ProdPackage)
 }
 
-// RegisterPackageDir records dirPath as the provider of importPath.
-// Callers must only invoke this for a directory's ProdPackage —
-// XTestPackage and AdhocPackage are never importable by anything else,
-// so registering either as a target would store an identity nothing
-// could ever actually resolve an import statement to.
-func (dg *DependencyGraph) RegisterPackageDir(dirPath, importPath string) {
-	dg.importPathToDir[importPath] = filepath.Clean(dirPath)
-}
-
 func (dg *DependencyGraph) AfferentDirs(dirPath string) []string {
 	consumers := dg.importedBy[filepath.Clean(dirPath)]
 	res := make([]string, 0, len(consumers))
@@ -54,6 +45,15 @@ func (dg *DependencyGraph) RegisterImports(consumerDir string, importPaths []str
 		dg.importedBy[targetDir][consumerDir] = true
 	}
 	dg.consumerImports[consumerDir] = newTargets
+}
+
+// RegisterPackageDir records dirPath as the provider of importPath.
+// Callers must only invoke this for a directory's ProdPackage —
+// XTestPackage and AdhocPackage are never importable by anything else,
+// so registering either as a target would store an identity nothing
+// could ever actually resolve an import statement to.
+func (dg *DependencyGraph) RegisterPackageDir(dirPath, importPath string) {
+	dg.importPathToDir[importPath] = filepath.Clean(dirPath)
 }
 
 func NewDependencyGraph() *DependencyGraph {

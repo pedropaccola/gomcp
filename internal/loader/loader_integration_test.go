@@ -8,24 +8,6 @@ import (
 	"testing"
 )
 
-func moduleRoot(tb testing.TB) string {
-	tb.Helper()
-	dir, err := os.Getwd()
-	if err != nil {
-		tb.Fatal(err)
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			tb.Fatal("go.mod not found above test directory")
-		}
-		dir = parent
-	}
-}
-
 // TestLoadSandbox runs Load against the real testdata/sandbox fixture —
 // the same module every other package's own tests bootstrap against —
 // confirming it survives everything the fixture deliberately covers: a
@@ -55,5 +37,23 @@ func TestLoadSandbox(t *testing.T) {
 	}
 	if len(result.AdhocParseErrors) != 0 {
 		t.Errorf("AdhocParseErrors = %v, want none", result.AdhocParseErrors)
+	}
+}
+
+func moduleRoot(tb testing.TB) string {
+	tb.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			tb.Fatal("go.mod not found above test directory")
+		}
+		dir = parent
 	}
 }

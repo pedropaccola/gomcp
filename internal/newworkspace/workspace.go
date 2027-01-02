@@ -15,9 +15,9 @@ import (
 
 var (
 	ErrInvalidSymbol    = errors.New("symbol is invalid for this resolution")
-	ErrPkgNotFound      = errors.New("package not found")
 	ErrMalformedPattern = errors.New("malformed pattern")
 	ErrNotTypeChecked   = errors.New("symbol is not type-checked")
+	ErrPkgNotFound      = errors.New("package not found")
 )
 
 type Workspace struct {
@@ -34,171 +34,25 @@ type Workspace struct {
 	externalPkgs map[string]*ExternalPackage
 }
 
-// Rebuild loads every internal package under rootDir and installs it
-// wholesale, discarding every unflushed edit and pending deletion, and
-// reports the targets it discarded. An empty workspace has nothing to
-// discard.
-// The fresh state is built before anything is replaced, so a failed load
-// leaves the current workspace untouched.
-func (w *Workspace) Rebuild(ctx context.Context) ([]string, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	// Captured before the swap, which replaces the overlay holding them.
-	marked := w.vfs.MarkedTargets()
-
-	fresh := NewWorkspace(w.rootDir)
-	if err := fresh.InstallInternal(ctx, "./..."); err != nil {
-		return nil, err
-	}
-
-	w.fset = fresh.fset
-	w.vfs = fresh.vfs
-	w.depGraph = fresh.depGraph
-	w.internalPkgs = fresh.internalPkgs
-	w.externalPkgs = fresh.externalPkgs
-
-	discarded := make([]string, 0, len(marked))
-	for _, target := range marked {
-		discarded = append(discarded, target.RenderFile())
-	}
-	return discarded, nil
-}
-
-// ResolveModules resolves every distinct module path among internalPkgs.
-func (w *Workspace) ResolveModules() []newmodel.PackageEntryShort {
+// Diagnostics returns every problem currently recorded across the
+// workspace, each at the narrowest target it can be attributed to: a
+// symbol where the position falls inside a declaration, its file
+// otherwise, and the package itself for problems carrying no position.
+func (w *Workspace) Diagnostics() []newmodel.DiagnosticEntry {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 
-	seen := make(map[string]bool)
-	entries := []newmodel.PackageEntryShort{}
+	entries := []newmodel.DiagnosticEntry{}
 	for _, pkg := range w.internalPkgs {
-		mp := pkg.ModulePath()
-		if mp == "" || seen[mp] {
-			continue
+		for _, diag := range pkg.AllDiagnostics() {
+			entries = append(entries, newmodel.DiagnosticEntry{
+				Target:   diag.Target.RenderSymbol(),
+				DiagKind: diag.Kind.String(),
+				Message:  diag.Msg,
+			})
 		}
-		seen[mp] = true
-		entries = append(entries, newmodel.PackageEntryShort{Target: mp})
 	}
 	return entries
-}
-
-// ResolvePackages returns each internal package of the workspace.
-func (w *Workspace) ResolvePackages() []newmodel.PackageEntryShort {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-
-	entries := make([]newmodel.PackageEntryShort, 0, len(w.internalPkgs))
-	for _, pkg := range w.internalPkgs {
-		entries = append(entries, newmodel.PackageEntryShort{Target: pkg.Target().RenderPackage()})
-	}
-	return entries
-}
-
-// ResolveFiles resolves targets into FileEntry, expanding a
-// package-scoped target to every file it contains.
-func (w *Workspace) ResolveFiles(ctx context.Context, targets []string) []newmodel.FileEntry {
-	if len(targets) == 0 {
-		return []newmodel.FileEntry{}
-	}
-
-	validTargets, invalidTargets := ParseTargets(targets)
-	w.installMissingExternals(ctx, validTargets)
-
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-
-	fileEntries := make([]newmodel.FileEntry, 0, len(validTargets)+len(invalidTargets))
-	for target, err := range invalidTargets {
-		fileEntries = append(fileEntries, newmodel.FileEntry{
-			Target: target,
-			Error:  err.Error(),
-		})
-	}
-	for _, target := range validTargets {
-		switch target.Scope() {
-		case ScopePackage:
-			pkg, err := w.resolvePackage(target, true)
-			if err != nil {
-				fileEntries = append(fileEntries, newmodel.FileEntry{
-					Target: target.RenderPackage(),
-					Error:  err.Error(),
-				})
-				continue
-			}
-			for _, file := range pkg.AllFiles() {
-				fileEntries = append(fileEntries, fileEntryFrom(file))
-			}
-		default: // ScopeFile or deeper
-			file, err := w.resolveFile(target, true)
-			if err != nil {
-				fileEntries = append(fileEntries, newmodel.FileEntry{
-					Target: target.RenderFile(),
-					Error:  err.Error(),
-				})
-				continue
-			}
-			fileEntries = append(fileEntries, fileEntryFrom(file))
-		}
-	}
-	return fileEntries
-}
-
-// ResolveSymbols resolves targets into SymbolEntry, expanding a
-// package- or file-scoped target to every symbol it contains.
-func (w *Workspace) ResolveSymbols(ctx context.Context, targets []string) []newmodel.SymbolEntry {
-	validTargets, invalidTargets := ParseTargets(targets)
-	w.installMissingExternals(ctx, validTargets)
-
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-
-	symbolEntries := make([]newmodel.SymbolEntry, 0, len(validTargets)+len(invalidTargets))
-	for target, err := range invalidTargets {
-		symbolEntries = append(symbolEntries, newmodel.SymbolEntry{
-			Target: target,
-			Error:  err.Error(),
-		})
-	}
-	for _, target := range validTargets {
-		switch target.Scope() {
-		case ScopePackage:
-			pkg, err := w.resolvePackage(target, true)
-			if err != nil {
-				symbolEntries = append(symbolEntries, newmodel.SymbolEntry{
-					Target: target.RenderPackage(),
-					Error:  err.Error(),
-				})
-				continue
-			}
-			for _, sym := range pkg.AllSymbols() {
-				symbolEntries = append(symbolEntries, symbolEntryFrom(sym))
-			}
-		case ScopeFile:
-			file, err := w.resolveFile(target, true)
-			if err != nil {
-				symbolEntries = append(symbolEntries, newmodel.SymbolEntry{
-					Target: target.RenderFile(),
-					Error:  err.Error(),
-				})
-				continue
-			}
-			for _, sym := range file.AllSymbols() {
-				symbolEntries = append(symbolEntries, symbolEntryFrom(sym))
-			}
-		default: // ScopeSymbol
-			sym, err := w.resolveSymbol(target, true)
-			if err != nil {
-				symbolEntries = append(symbolEntries, newmodel.SymbolEntry{
-					Target: target.RenderSymbol(),
-					Error:  err.Error(),
-				})
-				continue
-			}
-			symbolEntries = append(symbolEntries, symbolEntryFrom(sym))
-		}
-	}
-	return symbolEntries
 }
 
 // FindImplementors returns every internal declaration naming a type
@@ -409,57 +263,195 @@ func (w *Workspace) FindSymbolsMatching(pattern string) ([]newmodel.SymbolEntryS
 	return entries, nil
 }
 
-// Diagnostics returns every problem currently recorded across the
-// workspace, each at the narrowest target it can be attributed to: a
-// symbol where the position falls inside a declaration, its file
-// otherwise, and the package itself for problems carrying no position.
-func (w *Workspace) Diagnostics() []newmodel.DiagnosticEntry {
+// Rebuild loads every internal package under rootDir and installs it
+// wholesale, discarding every unflushed edit and pending deletion, and
+// reports the targets it discarded. An empty workspace has nothing to
+// discard.
+// The fresh state is built before anything is replaced, so a failed load
+// leaves the current workspace untouched.
+func (w *Workspace) Rebuild(ctx context.Context) ([]string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	// Captured before the swap, which replaces the overlay holding them.
+	marked := w.vfs.MarkedTargets()
+
+	fresh := NewWorkspace(w.rootDir)
+	if err := fresh.InstallInternal(ctx, "./..."); err != nil {
+		return nil, err
+	}
+
+	w.fset = fresh.fset
+	w.vfs = fresh.vfs
+	w.depGraph = fresh.depGraph
+	w.internalPkgs = fresh.internalPkgs
+	w.externalPkgs = fresh.externalPkgs
+
+	discarded := make([]string, 0, len(marked))
+	for _, target := range marked {
+		discarded = append(discarded, target.RenderFile())
+	}
+	return discarded, nil
+}
+
+// ResolveFiles resolves targets into FileEntry, expanding a
+// package-scoped target to every file it contains.
+func (w *Workspace) ResolveFiles(ctx context.Context, targets []string) []newmodel.FileEntry {
+	if len(targets) == 0 {
+		return []newmodel.FileEntry{}
+	}
+
+	validTargets, invalidTargets := ParseTargets(targets)
+	w.installMissingExternals(ctx, validTargets)
+
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 
-	entries := []newmodel.DiagnosticEntry{}
-	for _, pkg := range w.internalPkgs {
-		for _, diag := range pkg.AllDiagnostics() {
-			entries = append(entries, newmodel.DiagnosticEntry{
-				Target:   diag.Target.RenderSymbol(),
-				DiagKind: diag.Kind.String(),
-				Message:  diag.Msg,
-			})
+	fileEntries := make([]newmodel.FileEntry, 0, len(validTargets)+len(invalidTargets))
+	for target, err := range invalidTargets {
+		fileEntries = append(fileEntries, newmodel.FileEntry{
+			Target: target,
+			Error:  err.Error(),
+		})
+	}
+	for _, target := range validTargets {
+		switch target.Scope() {
+		case ScopePackage:
+			pkg, err := w.resolvePackage(target, true)
+			if err != nil {
+				fileEntries = append(fileEntries, newmodel.FileEntry{
+					Target: target.RenderPackage(),
+					Error:  err.Error(),
+				})
+				continue
+			}
+			for _, file := range pkg.AllFiles() {
+				fileEntries = append(fileEntries, fileEntryFrom(file))
+			}
+		default: // ScopeFile or deeper
+			file, err := w.resolveFile(target, true)
+			if err != nil {
+				fileEntries = append(fileEntries, newmodel.FileEntry{
+					Target: target.RenderFile(),
+					Error:  err.Error(),
+				})
+				continue
+			}
+			fileEntries = append(fileEntries, fileEntryFrom(file))
 		}
+	}
+	return fileEntries
+}
+
+// ResolveModules resolves every distinct module path among internalPkgs.
+func (w *Workspace) ResolveModules() []newmodel.PackageEntryShort {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	seen := make(map[string]bool)
+	entries := []newmodel.PackageEntryShort{}
+	for _, pkg := range w.internalPkgs {
+		mp := pkg.ModulePath()
+		if mp == "" || seen[mp] {
+			continue
+		}
+		seen[mp] = true
+		entries = append(entries, newmodel.PackageEntryShort{Target: mp})
 	}
 	return entries
 }
 
-// resolvePackage looks up target, consulting externalPkgs only when
-// includeExternal is set.
-func (w *Workspace) resolvePackage(target Target, includeExternal bool) (Package, error) {
-	if pkg, ok := w.internalPkgs[target.ImportPath]; ok {
-		return pkg, nil
+// ResolvePackages returns each internal package of the workspace.
+func (w *Workspace) ResolvePackages() []newmodel.PackageEntryShort {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	entries := make([]newmodel.PackageEntryShort, 0, len(w.internalPkgs))
+	for _, pkg := range w.internalPkgs {
+		entries = append(entries, newmodel.PackageEntryShort{Target: pkg.Target().RenderPackage()})
 	}
-	if includeExternal {
-		if pkg, ok := w.externalPkgs[target.ImportPath]; ok {
-			return pkg, nil
+	return entries
+}
+
+// ResolveSymbols resolves targets into SymbolEntry, expanding a
+// package- or file-scoped target to every symbol it contains.
+func (w *Workspace) ResolveSymbols(ctx context.Context, targets []string) []newmodel.SymbolEntry {
+	validTargets, invalidTargets := ParseTargets(targets)
+	w.installMissingExternals(ctx, validTargets)
+
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	symbolEntries := make([]newmodel.SymbolEntry, 0, len(validTargets)+len(invalidTargets))
+	for target, err := range invalidTargets {
+		symbolEntries = append(symbolEntries, newmodel.SymbolEntry{
+			Target: target,
+			Error:  err.Error(),
+		})
+	}
+	for _, target := range validTargets {
+		switch target.Scope() {
+		case ScopePackage:
+			pkg, err := w.resolvePackage(target, true)
+			if err != nil {
+				symbolEntries = append(symbolEntries, newmodel.SymbolEntry{
+					Target: target.RenderPackage(),
+					Error:  err.Error(),
+				})
+				continue
+			}
+			for _, sym := range pkg.AllSymbols() {
+				symbolEntries = append(symbolEntries, symbolEntryFrom(sym))
+			}
+		case ScopeFile:
+			file, err := w.resolveFile(target, true)
+			if err != nil {
+				symbolEntries = append(symbolEntries, newmodel.SymbolEntry{
+					Target: target.RenderFile(),
+					Error:  err.Error(),
+				})
+				continue
+			}
+			for _, sym := range file.AllSymbols() {
+				symbolEntries = append(symbolEntries, symbolEntryFrom(sym))
+			}
+		default: // ScopeSymbol
+			sym, err := w.resolveSymbol(target, true)
+			if err != nil {
+				symbolEntries = append(symbolEntries, newmodel.SymbolEntry{
+					Target: target.RenderSymbol(),
+					Error:  err.Error(),
+				})
+				continue
+			}
+			symbolEntries = append(symbolEntries, symbolEntryFrom(sym))
 		}
 	}
-	return nil, ErrPkgNotFound
+	return symbolEntries
 }
 
-// resolveFile looks up t's file within its resolved package.
-func (w *Workspace) resolveFile(t Target, includeExternal bool) (File, error) {
-	pkg, err := w.resolvePackage(t, includeExternal)
-	if err != nil {
-		return File{}, err
+// belongsToLoadedModule reports whether importPath falls under a
+// module already loaded into internalPkgs or externalPkgs. A
+// heuristic signal that a resolve miss is more likely stale data or
+// a typo than a genuine unloaded dependency.
+func (w *Workspace) belongsToLoadedModule(importPath string) bool {
+	// Respects the path boundary, so module "internal" does not claim
+	// import path "internalfoo".
+	under := func(modulePath string) bool {
+		return modulePath != "" &&
+			(importPath == modulePath || strings.HasPrefix(importPath, modulePath+"/"))
 	}
-	return pkg.FileAt(t.FileName)
-}
-
-// resolveSymbol looks up t's symbol within its resolved file.
-func (w *Workspace) resolveSymbol(t Target, includeExternal bool) (Symbol, error) {
-	file, err := w.resolveFile(t, includeExternal)
-	if err != nil {
-		return Symbol{}, err
+	for _, pkg := range w.internalPkgs {
+		if under(pkg.ModulePath()) {
+			return true
+		}
 	}
-	return file.SymbolAt(t.SymbolRecv, t.SymbolName)
+	for _, pkg := range w.externalPkgs {
+		if under(pkg.ModulePath()) {
+			return true
+		}
+	}
+	return false
 }
 
 // installMissingExternals loads, in one batch, every import path among
@@ -497,28 +489,47 @@ func (w *Workspace) installMissingExternals(ctx context.Context, targets []Targe
 	_ = w.InstallExternal(ctx, missing...)
 }
 
-// belongsToLoadedModule reports whether importPath falls under a
-// module already loaded into internalPkgs or externalPkgs. A
-// heuristic signal that a resolve miss is more likely stale data or
-// a typo than a genuine unloaded dependency.
-func (w *Workspace) belongsToLoadedModule(importPath string) bool {
-	// Respects the path boundary, so module "internal" does not claim
-	// import path "internalfoo".
-	under := func(modulePath string) bool {
-		return modulePath != "" &&
-			(importPath == modulePath || strings.HasPrefix(importPath, modulePath+"/"))
+// resolveFile looks up t's file within its resolved package.
+func (w *Workspace) resolveFile(t Target, includeExternal bool) (File, error) {
+	pkg, err := w.resolvePackage(t, includeExternal)
+	if err != nil {
+		return File{}, err
 	}
-	for _, pkg := range w.internalPkgs {
-		if under(pkg.ModulePath()) {
-			return true
+	return pkg.FileAt(t.FileName)
+}
+
+// resolvePackage looks up target, consulting externalPkgs only when
+// includeExternal is set.
+func (w *Workspace) resolvePackage(target Target, includeExternal bool) (Package, error) {
+	if pkg, ok := w.internalPkgs[target.ImportPath]; ok {
+		return pkg, nil
+	}
+	if includeExternal {
+		if pkg, ok := w.externalPkgs[target.ImportPath]; ok {
+			return pkg, nil
 		}
 	}
-	for _, pkg := range w.externalPkgs {
-		if under(pkg.ModulePath()) {
-			return true
-		}
+	return nil, ErrPkgNotFound
+}
+
+// resolveSymbol looks up t's symbol within its resolved file.
+func (w *Workspace) resolveSymbol(t Target, includeExternal bool) (Symbol, error) {
+	file, err := w.resolveFile(t, includeExternal)
+	if err != nil {
+		return Symbol{}, err
 	}
-	return false
+	return file.SymbolAt(t.SymbolRecv, t.SymbolName)
+}
+
+func NewWorkspace(rootDir string) *Workspace {
+	return &Workspace{
+		rootDir:      rootDir,
+		vfs:          NewOverlayFS(),
+		fset:         token.NewFileSet(),
+		depGraph:     NewDependencyGraph(),
+		internalPkgs: make(map[string]*InternalPackage),
+		externalPkgs: make(map[string]*ExternalPackage),
+	}
 }
 
 func fileEntryFrom(file File) newmodel.FileEntry {
@@ -546,16 +557,5 @@ func symbolEntryShortFrom(sym Symbol) newmodel.SymbolEntryShort {
 		TypeChecked:     sym.IsTypeChecked(),
 		SymbolKind:      sym.Kind.String(),
 		SymbolSignature: sym.Signature(),
-	}
-}
-
-func NewWorkspace(rootDir string) *Workspace {
-	return &Workspace{
-		rootDir:      rootDir,
-		vfs:          NewOverlayFS(),
-		fset:         token.NewFileSet(),
-		depGraph:     NewDependencyGraph(),
-		internalPkgs: make(map[string]*InternalPackage),
-		externalPkgs: make(map[string]*ExternalPackage),
 	}
 }

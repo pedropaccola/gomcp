@@ -11,45 +11,7 @@ import (
 	"github.com/pedropaccola/gomcp/internal/newworkspace"
 )
 
-var (
-	ErrEmptyInput = errors.New("empty input is unresolvable")
-)
-
-// ListModulesInput takes no target: it enumerates every module making
-// up this workspace.
-type ListModulesInput struct{}
-
-// ListModulesOutput is every internal module path, deliberately
-// excluding external modules — those are only known by whatever's been
-// lazily resolved so far, not a stable fact about the workspace.
-type ListModulesOutput struct {
-	Modules []newmodel.PackageEntryShort `json:"modules"`
-}
-
-// ListPackagesInput takes no target: it enumerates every installed
-// internal package.
-type ListPackagesInput struct{}
-
-// ListPackagesOutput is every installed package.
-type ListPackagesOutput struct {
-	Packages []newmodel.PackageEntryShort `json:"packages"`
-}
-
-// ListFilesInput addresses one package to list the files of.
-type ListFilesInput newmodel.TargetEntry
-
-// ListFilesOutput is every file in the addressed package.
-type ListFilesOutput struct {
-	Files []newmodel.FileEntryShort `json:"files"`
-}
-
-// ListSymbolsInput addresses one file to list the symbols of.
-type ListSymbolsInput newmodel.TargetEntry
-
-// ListSymbolsOutput is every top-level symbol in the addressed file.
-type ListSymbolsOutput struct {
-	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
-}
+var ErrEmptyInput = errors.New("empty input is unresolvable")
 
 // DescribeFilesInput is one or more file targets to describe, all
 // resolved independently.
@@ -67,6 +29,25 @@ type DescribeSymbolsInput newmodel.TargetEntries
 // DescribeSymbolsOutput is every resolved symbol, sorted by target.
 type DescribeSymbolsOutput struct {
 	Symbols []newmodel.SymbolEntry `json:"symbols"`
+}
+
+// DiagnosticsWorkspaceInput takes no target: it reports the full
+// workspace diagnostic inventory.
+type DiagnosticsWorkspaceInput struct{}
+
+// DiagnosticsWorkspaceOutput is every current diagnostic, sorted by
+// target.
+type DiagnosticsWorkspaceOutput struct {
+	Diagnostics []newmodel.DiagnosticEntry `json:"diagnostics"`
+}
+
+// DiskReloadInput takes no target: it rebuilds the whole workspace.
+type DiskReloadInput struct{}
+
+// DiskReloadOutput is every target whose in-memory state was discarded:
+// unflushed edits and pending deletions, never untouched files.
+type DiskReloadOutput struct {
+	Discarded []string `json:"discarded"`
 }
 
 // FindSymbolImplementorsInput addresses one interface type to find
@@ -118,77 +99,40 @@ type FindSymbolRegexpOutput struct {
 	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
 }
 
-// DiagnosticsWorkspaceInput takes no target: it reports the full
-// workspace diagnostic inventory.
-type DiagnosticsWorkspaceInput struct{}
+// ListFilesInput addresses one package to list the files of.
+type ListFilesInput newmodel.TargetEntry
 
-// DiagnosticsWorkspaceOutput is every current diagnostic, sorted by
-// target.
-type DiagnosticsWorkspaceOutput struct {
-	Diagnostics []newmodel.DiagnosticEntry `json:"diagnostics"`
+// ListFilesOutput is every file in the addressed package.
+type ListFilesOutput struct {
+	Files []newmodel.FileEntryShort `json:"files"`
 }
 
-// DiskReloadInput takes no target: it rebuilds the whole workspace.
-type DiskReloadInput struct{}
+// ListModulesInput takes no target: it enumerates every module making
+// up this workspace.
+type ListModulesInput struct{}
 
-// DiskReloadOutput is every target whose in-memory state was discarded:
-// unflushed edits and pending deletions, never untouched files.
-type DiskReloadOutput struct {
-	Discarded []string `json:"discarded"`
+// ListModulesOutput is every internal module path, deliberately
+// excluding external modules — those are only known by whatever's been
+// lazily resolved so far, not a stable fact about the workspace.
+type ListModulesOutput struct {
+	Modules []newmodel.PackageEntryShort `json:"modules"`
 }
 
-func ListModules(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListModulesInput, ListModulesOutput] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, _ ListModulesInput) (*mcp.CallToolResult, ListModulesOutput, error) {
-		out := workspace.ResolveModules()
-		slices.SortFunc(out, func(a, b newmodel.PackageEntryShort) int {
-			return cmp.Compare(a.Target, b.Target)
-		})
-		return nil, ListModulesOutput{Modules: out}, nil
-	}
+// ListPackagesInput takes no target: it enumerates every installed
+// internal package.
+type ListPackagesInput struct{}
+
+// ListPackagesOutput is every installed package.
+type ListPackagesOutput struct {
+	Packages []newmodel.PackageEntryShort `json:"packages"`
 }
 
-func ListPackages(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListPackagesInput, ListPackagesOutput] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, _ ListPackagesInput) (*mcp.CallToolResult, ListPackagesOutput, error) {
-		out := workspace.ResolvePackages()
-		slices.SortFunc(out, func(a, b newmodel.PackageEntryShort) int {
-			return cmp.Compare(a.Target, b.Target)
-		})
-		return nil, ListPackagesOutput{Packages: out}, nil
-	}
-}
+// ListSymbolsInput addresses one file to list the symbols of.
+type ListSymbolsInput newmodel.TargetEntry
 
-func ListFiles(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListFilesInput, ListFilesOutput] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, in ListFilesInput) (*mcp.CallToolResult, ListFilesOutput, error) {
-		var out []newmodel.FileEntryShort
-		files := workspace.ResolveFiles(ctx, []string{in.Target})
-		if len(files) == 0 {
-			return nil, ListFilesOutput{}, ErrEmptyInput
-		}
-		for _, file := range files {
-			out = append(out, file.FileEntryShort)
-		}
-		slices.SortFunc(out, func(a, b newmodel.FileEntryShort) int {
-			return cmp.Compare(a.Target, b.Target)
-		})
-		return nil, ListFilesOutput{Files: out}, nil
-	}
-}
-
-func ListSymbols(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListSymbolsInput, ListSymbolsOutput] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, in ListSymbolsInput) (*mcp.CallToolResult, ListSymbolsOutput, error) {
-		var out []newmodel.SymbolEntryShort
-		symbols := workspace.ResolveSymbols(ctx, []string{in.Target})
-		if len(symbols) == 0 {
-			return nil, ListSymbolsOutput{}, ErrEmptyInput
-		}
-		for _, symbol := range symbols {
-			out = append(out, symbol.SymbolEntryShort)
-		}
-		slices.SortFunc(out, func(a, b newmodel.SymbolEntryShort) int {
-			return cmp.Compare(a.Target, b.Target)
-		})
-		return nil, ListSymbolsOutput{Symbols: out}, nil
-	}
+// ListSymbolsOutput is every top-level symbol in the addressed file.
+type ListSymbolsOutput struct {
+	Symbols []newmodel.SymbolEntryShort `json:"symbols"`
 }
 
 func DescribeFiles(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[DescribeFilesInput, DescribeFilesOutput] {
@@ -214,6 +158,31 @@ func DescribeSymbols(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[Descr
 			return cmp.Compare(a.Target, b.Target)
 		})
 		return nil, DescribeSymbolsOutput{Symbols: out}, nil
+	}
+}
+
+func DiagnosticsWorkspace(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[DiagnosticsWorkspaceInput, DiagnosticsWorkspaceOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, _ DiagnosticsWorkspaceInput) (*mcp.CallToolResult, DiagnosticsWorkspaceOutput, error) {
+		out := workspace.Diagnostics()
+		slices.SortFunc(out, func(a, b newmodel.DiagnosticEntry) int {
+			// Two cmps: many diagnostics share one target, message is the tiebreaker.
+			if c := cmp.Compare(a.Target, b.Target); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Message, b.Message)
+		})
+		return nil, DiagnosticsWorkspaceOutput{Diagnostics: out}, nil
+	}
+}
+
+func DiskReload(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[DiskReloadInput, DiskReloadOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, _ DiskReloadInput) (*mcp.CallToolResult, DiskReloadOutput, error) {
+		out, err := workspace.Rebuild(ctx)
+		if err != nil {
+			return nil, DiskReloadOutput{}, err
+		}
+		slices.Sort(out)
+		return nil, DiskReloadOutput{Discarded: out}, nil
 	}
 }
 
@@ -289,27 +258,56 @@ func FindSymbolRegexp(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[Find
 	}
 }
 
-func DiagnosticsWorkspace(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[DiagnosticsWorkspaceInput, DiagnosticsWorkspaceOutput] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, _ DiagnosticsWorkspaceInput) (*mcp.CallToolResult, DiagnosticsWorkspaceOutput, error) {
-		out := workspace.Diagnostics()
-		slices.SortFunc(out, func(a, b newmodel.DiagnosticEntry) int {
-			// Two cmps: many diagnostics share one target, message is the tiebreaker.
-			if c := cmp.Compare(a.Target, b.Target); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.Message, b.Message)
+func ListFiles(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListFilesInput, ListFilesOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in ListFilesInput) (*mcp.CallToolResult, ListFilesOutput, error) {
+		var out []newmodel.FileEntryShort
+		files := workspace.ResolveFiles(ctx, []string{in.Target})
+		if len(files) == 0 {
+			return nil, ListFilesOutput{}, ErrEmptyInput
+		}
+		for _, file := range files {
+			out = append(out, file.FileEntryShort)
+		}
+		slices.SortFunc(out, func(a, b newmodel.FileEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
 		})
-		return nil, DiagnosticsWorkspaceOutput{Diagnostics: out}, nil
+		return nil, ListFilesOutput{Files: out}, nil
 	}
 }
 
-func DiskReload(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[DiskReloadInput, DiskReloadOutput] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, _ DiskReloadInput) (*mcp.CallToolResult, DiskReloadOutput, error) {
-		out, err := workspace.Rebuild(ctx)
-		if err != nil {
-			return nil, DiskReloadOutput{}, err
+func ListModules(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListModulesInput, ListModulesOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, _ ListModulesInput) (*mcp.CallToolResult, ListModulesOutput, error) {
+		out := workspace.ResolveModules()
+		slices.SortFunc(out, func(a, b newmodel.PackageEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, ListModulesOutput{Modules: out}, nil
+	}
+}
+
+func ListPackages(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListPackagesInput, ListPackagesOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, _ ListPackagesInput) (*mcp.CallToolResult, ListPackagesOutput, error) {
+		out := workspace.ResolvePackages()
+		slices.SortFunc(out, func(a, b newmodel.PackageEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, ListPackagesOutput{Packages: out}, nil
+	}
+}
+
+func ListSymbols(workspace *newworkspace.Workspace) mcp.ToolHandlerFor[ListSymbolsInput, ListSymbolsOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in ListSymbolsInput) (*mcp.CallToolResult, ListSymbolsOutput, error) {
+		var out []newmodel.SymbolEntryShort
+		symbols := workspace.ResolveSymbols(ctx, []string{in.Target})
+		if len(symbols) == 0 {
+			return nil, ListSymbolsOutput{}, ErrEmptyInput
 		}
-		slices.Sort(out)
-		return nil, DiskReloadOutput{Discarded: out}, nil
+		for _, symbol := range symbols {
+			out = append(out, symbol.SymbolEntryShort)
+		}
+		slices.SortFunc(out, func(a, b newmodel.SymbolEntryShort) int {
+			return cmp.Compare(a.Target, b.Target)
+		})
+		return nil, ListSymbolsOutput{Symbols: out}, nil
 	}
 }

@@ -86,6 +86,16 @@ func Register(server *mcp.Server, workspace *newworkspace.Workspace) {
 	}, DiskReload(workspace))
 }
 
+// mutates annotates a tool that changes workspace or disk state.
+func mutates(title string, destructive bool) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{
+		Title:           title,
+		IdempotentHint:  true,
+		DestructiveHint: new(destructive),
+		OpenWorldHint:   new(false),
+	}
+}
+
 // reads annotates a read-only tool.
 func reads(title string) *mcp.ToolAnnotations {
 	return &mcp.ToolAnnotations{
@@ -93,16 +103,6 @@ func reads(title string) *mcp.ToolAnnotations {
 		ReadOnlyHint:    true,
 		IdempotentHint:  true,
 		DestructiveHint: new(false),
-		OpenWorldHint:   new(false),
-	}
-}
-
-// mutates annotates a tool that changes workspace or disk state.
-func mutates(title string, destructive bool) *mcp.ToolAnnotations {
-	return &mcp.ToolAnnotations{
-		Title:           title,
-		IdempotentHint:  true,
-		DestructiveHint: new(destructive),
 		OpenWorldHint:   new(false),
 	}
 }

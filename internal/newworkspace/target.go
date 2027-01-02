@@ -7,17 +7,7 @@ import (
 	"strings"
 )
 
-var (
-	ErrMalformedTarget = errors.New("malformed target")
-)
-
-const (
-	ScopePackage TargetScope = iota
-	ScopeFile
-	ScopeSymbol
-)
-
-type TargetScope int
+var ErrMalformedTarget = errors.New("malformed target")
 
 // Target is a target string's address components, computed from its
 // ImportPath. ImportPath is always populated. FileName, SymbolRecv,
@@ -28,6 +18,23 @@ type Target struct {
 	FileName   string
 	SymbolRecv string
 	SymbolName string
+}
+
+// RenderFile renders the canonical file target string for t.
+// Symbol is stripped from the rendered target.
+func (t Target) RenderFile() string {
+	rendered := t.RenderPackage()
+
+	if t.FileName != "" {
+		rendered += "/" + t.FileName
+	}
+	return rendered
+}
+
+// RenderPackage renders the canonical package target string for
+// t. FileName and Symbol are stripped from the rendered target.
+func (t Target) RenderPackage() string {
+	return t.ImportPath
 }
 
 // RenderSymbol renders the full canonical target string for t. Up to
@@ -47,22 +54,23 @@ func (t Target) RenderSymbol() string {
 	return rendered
 }
 
-// RenderPackage renders the canonical package target string for
-// t. FileName and Symbol are stripped from the rendered target.
-func (t Target) RenderPackage() string {
-	return t.ImportPath
-}
-
-// RenderFile renders the canonical file target string for t.
-// Symbol is stripped from the rendered target.
-func (t Target) RenderFile() string {
-	rendered := t.RenderPackage()
-
-	if t.FileName != "" {
-		rendered += "/" + t.FileName
+func (t Target) Scope() TargetScope {
+	if t.SymbolName != "" {
+		return ScopeSymbol
 	}
-	return rendered
+	if t.FileName != "" {
+		return ScopeFile
+	}
+	return ScopePackage
 }
+
+type TargetScope int
+
+const (
+	ScopePackage TargetScope = iota
+	ScopeFile
+	ScopeSymbol
+)
 
 // ParseTarget parses an encoded target string to its address components.
 // Fails only on malformed input. ImportPath always populated.
@@ -118,14 +126,4 @@ func ParseTargets(targets []string) (valid []Target, invalid map[string]error) {
 		validTargets = append(validTargets, validTarget)
 	}
 	return validTargets, invalidTargets
-}
-
-func (t Target) Scope() TargetScope {
-	if t.SymbolName != "" {
-		return ScopeSymbol
-	}
-	if t.FileName != "" {
-		return ScopeFile
-	}
-	return ScopePackage
 }

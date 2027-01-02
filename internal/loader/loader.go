@@ -16,9 +16,9 @@ import (
 )
 
 const (
-	ReasonSibling AdhocReason = "sibling" // shares a directory with an already-compiled package
-	ReasonReplace AdhocReason = "replace" // derived from a go.mod/go.work replace directive
 	ReasonModule  AdhocReason = "module"  // derived by walking up to the nearest go.mod
+	ReasonReplace AdhocReason = "replace" // derived from a go.mod/go.work replace directive
+	ReasonSibling AdhocReason = "sibling" // shares a directory with an already-compiled package
 )
 
 // AdhocReason explains how a file outside go/packages' own compiled set
@@ -66,13 +66,6 @@ type Result struct {
 	AdhocParseErrors map[string]error
 }
 
-// packageIdentity is the pair of paths that locate a package: its own
-// import path, and the module containing it.
-type packageIdentity struct {
-	importPath string
-	modulePath string
-}
-
 // adhocResolver holds the transient state needed to discover every file
 // go/packages didn't already compile, and to resolve each one's own
 // import path.
@@ -115,38 +108,6 @@ func (ar *adhocResolver) discover(patterns []string) error {
 		}
 	}
 	return nil
-}
-
-// visitFile folds one discovered path into the adhocResolver's state: a
-// go.mod/go.work is parsed immediately for topology, a .go file not
-// already compiled is queued for adhoc resolution, everything else is
-// ignored.
-func (ar *adhocResolver) visitFile(absPath string) {
-	if isVendored(absPath) {
-		return
-	}
-	switch filepath.Base(absPath) {
-	case "go.mod":
-		ar.mapGoMod(absPath)
-		return
-	case "go.work":
-		ar.mapGoWork(absPath)
-		return
-	}
-	if strings.HasSuffix(absPath, ".go") && !ar.alreadyResolvedFiles[absPath] {
-		ar.candidateFiles[absPath] = true
-	}
-}
-
-// isVendored reports whether absPath lies under a vendor directory, at
-// any depth, matching what "./..." itself excludes.
-func isVendored(absPath string) bool {
-	for _, seg := range strings.Split(filepath.ToSlash(absPath), "/") {
-		if seg == "vendor" {
-			return true
-		}
-	}
-	return false
 }
 
 // mapGoMod parses absPath's own go.mod, recording its module path and
@@ -196,6 +157,48 @@ func (ar *adhocResolver) mapGoWork(absPath string) {
 		useDir := filepath.Clean(filepath.Join(workDir, use.Path))
 		ar.mapGoMod(filepath.Join(useDir, "go.mod"))
 	}
+}
+
+// moduleImportPath walks up from dir to the nearest go.mod recorded in
+// dirToModulePath, joining dir's own relative position onto that
+// module's path.
+func (ar *adhocResolver) moduleImportPath(dir string) (packageIdentity, bool) {
+	for curr := dir; ; {
+		if modPath, ok := ar.dirToModulePath[curr]; ok {
+			rel, err := filepath.Rel(curr, dir)
+			if err != nil || rel == "." {
+				return packageIdentity{importPath: modPath, modulePath: modPath}, true
+			}
+			return packageIdentity{
+				importPath: path.Join(modPath, filepath.ToSlash(rel)),
+				modulePath: modPath,
+			}, true
+		}
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			return packageIdentity{}, false
+		}
+		curr = parent
+	}
+}
+
+// replaceImportPath reports the import path a replace directive assigns
+// to dir, if dir is or is nested under some replace target directory.
+// The directive names a module, so dir's own relative position joins
+// onto it exactly as it does for the enclosing-go.mod walk.
+func (ar *adhocResolver) replaceImportPath(dir string) (packageIdentity, bool) {
+	for targetDir, modulePath := range ar.dirToReplacedModulePath {
+		if dir == targetDir {
+			return packageIdentity{importPath: modulePath, modulePath: modulePath}, true
+		}
+		if rel, err := filepath.Rel(targetDir, dir); err == nil && !strings.HasPrefix(rel, "..") {
+			return packageIdentity{
+				importPath: path.Join(modulePath, filepath.ToSlash(rel)),
+				modulePath: modulePath,
+			}, true
+		}
+	}
+	return packageIdentity{}, false
 }
 
 // resolve parses every discovered file independently. A parse failure
@@ -264,46 +267,46 @@ func (ar *adhocResolver) resolveImportPath(absPath string) FileMeta {
 	return meta
 }
 
-// replaceImportPath reports the import path a replace directive assigns
-// to dir, if dir is or is nested under some replace target directory.
-// The directive names a module, so dir's own relative position joins
-// onto it exactly as it does for the enclosing-go.mod walk.
-func (ar *adhocResolver) replaceImportPath(dir string) (packageIdentity, bool) {
-	for targetDir, modulePath := range ar.dirToReplacedModulePath {
-		if dir == targetDir {
-			return packageIdentity{importPath: modulePath, modulePath: modulePath}, true
-		}
-		if rel, err := filepath.Rel(targetDir, dir); err == nil && !strings.HasPrefix(rel, "..") {
-			return packageIdentity{
-				importPath: path.Join(modulePath, filepath.ToSlash(rel)),
-				modulePath: modulePath,
-			}, true
-		}
+// visitFile folds one discovered path into the adhocResolver's state: a
+// go.mod/go.work is parsed immediately for topology, a .go file not
+// already compiled is queued for adhoc resolution, everything else is
+// ignored.
+func (ar *adhocResolver) visitFile(absPath string) {
+	if isVendored(absPath) {
+		return
 	}
-	return packageIdentity{}, false
+	switch filepath.Base(absPath) {
+	case "go.mod":
+		ar.mapGoMod(absPath)
+		return
+	case "go.work":
+		ar.mapGoWork(absPath)
+		return
+	}
+	if strings.HasSuffix(absPath, ".go") && !ar.alreadyResolvedFiles[absPath] {
+		ar.candidateFiles[absPath] = true
+	}
 }
 
-// moduleImportPath walks up from dir to the nearest go.mod recorded in
-// dirToModulePath, joining dir's own relative position onto that
-// module's path.
-func (ar *adhocResolver) moduleImportPath(dir string) (packageIdentity, bool) {
-	for curr := dir; ; {
-		if modPath, ok := ar.dirToModulePath[curr]; ok {
-			rel, err := filepath.Rel(curr, dir)
-			if err != nil || rel == "." {
-				return packageIdentity{importPath: modPath, modulePath: modPath}, true
-			}
-			return packageIdentity{
-				importPath: path.Join(modPath, filepath.ToSlash(rel)),
-				modulePath: modPath,
-			}, true
-		}
-		parent := filepath.Dir(curr)
-		if parent == curr {
-			return packageIdentity{}, false
-		}
-		curr = parent
+// walkDiscretePattern visits dir's own entries only, one level, no
+// descent into subdirectories. A path already covered by cfg.Overlay is
+// skipped — discover's own overlay pass already visited it.
+func (ar *adhocResolver) walkDiscretePattern(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
 	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		absPath := filepath.Join(dir, e.Name())
+		if _, ok := ar.cfg.Overlay[absPath]; ok {
+			continue
+		}
+		ar.visitFile(absPath)
+	}
+	return nil
 }
 
 // walkRecursivePattern walks dir and every subdirectory, visiting each
@@ -333,25 +336,11 @@ func (ar *adhocResolver) walkRecursivePattern(dir string) error {
 	})
 }
 
-// walkDiscretePattern visits dir's own entries only, one level, no
-// descent into subdirectories. A path already covered by cfg.Overlay is
-// skipped — discover's own overlay pass already visited it.
-func (ar *adhocResolver) walkDiscretePattern(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		absPath := filepath.Join(dir, e.Name())
-		if _, ok := ar.cfg.Overlay[absPath]; ok {
-			continue
-		}
-		ar.visitFile(absPath)
-	}
-	return nil
+// packageIdentity is the pair of paths that locate a package: its own
+// import path, and the module containing it.
+type packageIdentity struct {
+	importPath string
+	modulePath string
 }
 
 // Load runs go/packages.Load against patterns, appending into cfg.Fset,
@@ -408,36 +397,6 @@ func Load(cfg Config, external bool, patterns ...string) (Result, error) {
 	return result, nil
 }
 
-// readFileSource resolves each path's content, preferring overlay's content
-// over disk for any path already present there.
-func readFileSource(paths []string, overlay map[string][]byte) (map[string][]byte, error) {
-	src := make(map[string][]byte)
-	for _, path := range paths {
-		if _, ok := src[path]; ok {
-			continue
-		}
-		if content, ok := overlay[path]; ok {
-			src[path] = content
-			continue
-		}
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("reading %q: %w", path, err)
-		}
-		src[path] = content
-	}
-	return src, nil
-}
-
-// isSubpath reports whether target is base or a descendant of it.
-func isSubpath(base, target string) bool {
-	rel, err := filepath.Rel(base, target)
-	if err != nil {
-		return false
-	}
-	return !strings.HasPrefix(rel, "..")
-}
-
 // NewAdhocResolver seeds an adhocResolver from srcPkgs' own already-compiled
 // files and directories, so discover/resolve never re-examine what
 // go/packages already settled. The synthetic go-test binary variant
@@ -470,4 +429,45 @@ func NewAdhocResolver(cfg Config, srcPkgs []*packages.Package) *adhocResolver {
 		r.dirToCompiledDir[srcPkg.Dir] = packageIdentity{importPath: importPath, modulePath: modulePath}
 	}
 	return r
+}
+
+// isSubpath reports whether target is base or a descendant of it.
+func isSubpath(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return !strings.HasPrefix(rel, "..")
+}
+
+// isVendored reports whether absPath lies under a vendor directory, at
+// any depth, matching what "./..." itself excludes.
+func isVendored(absPath string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(absPath), "/") {
+		if seg == "vendor" {
+			return true
+		}
+	}
+	return false
+}
+
+// readFileSource resolves each path's content, preferring overlay's content
+// over disk for any path already present there.
+func readFileSource(paths []string, overlay map[string][]byte) (map[string][]byte, error) {
+	src := make(map[string][]byte)
+	for _, path := range paths {
+		if _, ok := src[path]; ok {
+			continue
+		}
+		if content, ok := overlay[path]; ok {
+			src[path] = content
+			continue
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("reading %q: %w", path, err)
+		}
+		src[path] = content
+	}
+	return src, nil
 }

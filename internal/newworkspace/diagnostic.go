@@ -30,13 +30,12 @@ func (dk DiagKind) String() string {
 	return names[dk]
 }
 
-// PackageDiagnostic reports a problem with a package as a whole: a
-// build-configuration or list-level failure, or one propagated from a
-// broken dependency. Carries no position, because nothing narrower than
-// the package is known.
-type PackageDiagnostic struct {
-	Kind DiagKind
-	Msg  string
+// Diagnostic is a problem report resolved to the narrowest target it can
+// be attributed to.
+type Diagnostic struct {
+	Target Target
+	Kind   DiagKind
+	Msg    string
 }
 
 // FileDiagnostic reports a problem positioned within one file: a parse
@@ -48,27 +47,13 @@ type FileDiagnostic struct {
 	Col  int
 }
 
-// Diagnostic is a problem report resolved to the narrowest target it can
-// be attributed to.
-type Diagnostic struct {
-	Target Target
-	Kind   DiagKind
-	Msg    string
-}
-
-// diagKindOf translates a packages.ErrorKind into our own DiagKind
-// vocabulary.
-func diagKindOf(kind packages.ErrorKind) DiagKind {
-	switch kind {
-	case packages.ListError:
-		return DiagList
-	case packages.ParseError:
-		return DiagParse
-	case packages.TypeError:
-		return DiagType
-	default:
-		return DiagUnknown
-	}
+// PackageDiagnostic reports a problem with a package as a whole: a
+// build-configuration or list-level failure, or one propagated from a
+// broken dependency. Carries no position, because nothing narrower than
+// the package is known.
+type PackageDiagnostic struct {
+	Kind DiagKind
+	Msg  string
 }
 
 // NewDiagnosticsFromPackageErrors classifies every one of errs: ListError/
@@ -111,6 +96,21 @@ func NewDiagnosticsFromParseErrors(err error) []FileDiagnostic {
 		return diags
 	}
 	return []FileDiagnostic{{Kind: DiagParse, Msg: err.Error()}}
+}
+
+// diagKindOf translates a packages.ErrorKind into our own DiagKind
+// vocabulary.
+func diagKindOf(kind packages.ErrorKind) DiagKind {
+	switch kind {
+	case packages.ListError:
+		return DiagList
+	case packages.ParseError:
+		return DiagParse
+	case packages.TypeError:
+		return DiagType
+	default:
+		return DiagUnknown
+	}
 }
 
 // parseErrorPos parses a packages.Error's own "file:line:col" (or
