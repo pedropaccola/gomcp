@@ -37,8 +37,8 @@ Check the order of two steps only when a rule needs that order.
 ## The sandbox
 
 `testdata/sandbox` is a module that has defects on purpose. It has a package
-with type errors, grouped declarations, `iota`, generics, external test files
-and files that the build excludes. When a feature needs a new shape, add the
+with type errors, grouped declarations, `iota`, generics, XTest files and
+files that the build excludes. When a feature needs a new shape, add the
 shape to the sandbox.
 
 A test never writes to the sandbox. A test that flushes copies it to

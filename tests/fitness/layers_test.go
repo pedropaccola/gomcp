@@ -8,7 +8,7 @@ import (
 )
 
 // layers gives the packages of the module that the code of each package can
-// import. A test file can also import the packages of its row of testLayers.
+// import. A _test.go file can also import the packages of its row of testLayers.
 var layers = map[string][]string{
 	"cmd/gomcp":             {"internal/newtools", "internal/newworkspace", "internal/store", "internal/tools"},
 	"internal/loader":       {},
