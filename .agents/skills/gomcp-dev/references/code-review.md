@@ -1,6 +1,6 @@
 # The brief of a review agent
 
-You review one change before it goes to main. Do not edit, commit or push.
+You review one change before the user reviews it. Do not edit, commit or push.
 The agent that gives you this brief also gives you the diff of each commit
 and its message. It also gives you the plan or the request of the user, and
 the checks of the change.
@@ -55,9 +55,13 @@ Such a finding names the candidate, not a criterion.
     concept.
 - Names that a reader understands without the code around them. When a name
   needs its doc comment, change the name.
-- The name gives the kind of the function. `Is` starts a function that gives a
-  bool. `To` starts a conversion of the receiver to another type, with no other
-  input. `New` starts a constructor.
+- The name gives the kind of the function. `To` starts a conversion of the
+  receiver to another type, with no other input. `New` starts a constructor.
+- The name of a function that gives a bool reads as a question or a statement
+  at the call, and tells the fact that the function checks. Use the prefix that
+  fits, for example `is`, `has`, `can`, `should` or `will`.
+- Explicit conditions. When its own words do not make a condition clear, give
+  it a name: a function or a local variable.
 - Functions that share parameters take them in the same order.
 
 ## Packages
@@ -86,6 +90,11 @@ Such a finding names the candidate, not a criterion.
 - The long form of each flag of a command, when the command has one.
 
 ## Commits
+
+A commit has one purpose and stays small. Only a new feature or a new file can
+make it large. A correction of code that the branch itself adds goes into the
+commit that adds it. So no commit adds code that a later commit replaces,
+unless the later commit has this purpose.
 
 When a commit changes the code of a declaration, it also has the changes to
 the comments of this declaration. In a grouped declaration, apply this to

@@ -14,11 +14,11 @@ description: Rules for a change to gomcp itself, in this repository. Load this s
 | [references/tests.md](references/tests.md) | Before you write or change a test. |
 | [references/code-review.md](references/code-review.md) | Before you write or change code. Write code by its criteria. |
 | [references/subtraction-pass.md](references/subtraction-pass.md) | When the size test fails, or the user asks for a subtraction pass. |
-| [references/reviews.md](references/reviews.md) | Before a change goes to main, and after the report of a review. |
+| [references/reviews.md](references/reviews.md) | After a dev agent makes a change, and after the report of a review. |
 
 Brief each dev agent with
 [references/dev-agent-rules.md](references/dev-agent-rules.md), by its
-absolute path. Read it before you change a file: its rules apply to you too.
+absolute path.
 
 ## The migration to v2
 
@@ -49,6 +49,22 @@ Put each rule only in the text that its reader loads. Before you add a rule,
 search `AGENTS.md` and this skill for it. The server instructions and the
 tool descriptions are texts too, and each session of each user pays for them.
 
+## The development cycle
+
+The main session only orchestrates: it writes the briefs, passes on the results
+and pushes the branches. It changes no file. Each change of the code or of a
+text, also a small one or a rename, goes through these steps:
+
+1. A plan agent writes the exact changes into a file.
+2. A dev agent makes the changes.
+3. The review agents of [references/reviews.md](references/reviews.md) check
+   them.
+4. The user gets the commits in a branch to review, after the agent reviews are
+   complete. When a change renames a concept of main, the report to the user
+   gives the old and the new name.
+5. The main session moves main to the change only after the OK of the user, with
+   no other agent review.
+
 ## Dev agents
 
 Give one dev agent at most about 15 items. Run one dev agent at a time, in the
@@ -57,6 +73,3 @@ Call `disk_flush` before a review starts, and change nothing until it ends.
 
 When the size test fails, tell the user. Only the user lets a baseline grow
 with no subtraction pass.
-
-A change goes to main only with the OK of the user, after the reviews of
-[references/reviews.md](references/reviews.md).

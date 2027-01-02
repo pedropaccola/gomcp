@@ -49,7 +49,8 @@ give it after "In code:".
 | Word | Meaning | Not |
 | --- | --- | --- |
 | v1, v2 | The two implementations in the repository. In code: the constant `V2`; the packages of v1, `devkit.Legacy`. | old, new (alone) |
-| dev agent | A Claude Code agent that changes or reviews this repository, with a brief of this skill. | subagent (alone) |
+| main session | The Claude Code session that the user talks to. | coordinator |
+| dev agent | A Claude Code agent that changes this repository. A plan agent or a review agent is not a dev agent. | subagent (alone) |
 | injected text | A text that a session gets at its start. For a user of gomcp: the server instructions and the listed tools. For the work on gomcp: `AGENTS.md`, this skill and the briefs. In code: `devkit.ContextFiles`. | context, start text |
 | review level | The level of a finding: must-fix, should-fix or note. | severity |
 | break | A temporary change of the code that shows which tests catch it. A break test makes a break in a copy of the tree, makes sure that the test fails, and deletes the copy. | mutation |

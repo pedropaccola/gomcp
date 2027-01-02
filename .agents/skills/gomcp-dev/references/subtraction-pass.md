@@ -26,12 +26,11 @@ the pass scope (see the glossary), not a diff.
    each run group, or for each part of a split run group. A comment change can
    need a second commit, by "Commits" of `code-review.md`. Its report gives each
    candidate that it dropped or applied in part, with the reason.
-5. The session that runs the pass tells the user these candidates. It adds a
-   refused or dropped candidate to "Not candidates", with its reason, when a
-   later run can propose it again. It does not add a reason that the list
-   already gives.
-6. After the last commit, run `go run ./scripts/size -update`. Commit the new
-   baseline, `tests/fitness/size-baseline.json`.
+5. The main session tells the user these candidates. A dev agent adds a refused
+   or dropped candidate to "Not candidates", with its reason, when a later run
+   can propose it again. It does not add a reason that the list already gives.
+6. After the last change, a dev agent runs `go run ./scripts/size -update`. It
+   commits the new baseline, `tests/fitness/size-baseline.json`.
 
 ## Steps of a run
 

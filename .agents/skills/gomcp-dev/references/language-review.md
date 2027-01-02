@@ -1,6 +1,6 @@
 # The brief of a language review agent
 
-You review the text of one change before it goes to main. Do not edit,
+You review the text of one change before the user reviews it. Do not edit,
 commit or push. The agent that gives you this brief also gives you the diff
 of each commit and its message.
 

@@ -1,12 +1,11 @@
 # Reviews
 
-Before a change goes to main, review it in this order. Each review is one
-agent with one task.
+Do these reviews in this order. Each review is one agent with one task.
 
 1. Give the change to a review agent, with the brief
-   `code-review.md`. Apply its fixes.
+   `code-review.md`. The dev agent applies its fixes.
 2. When the change has a text, give the fixed change to a language review
-   agent, with the brief `language-review.md`. Apply its fixes.
+   agent, with the brief `language-review.md`. The dev agent applies its fixes.
 
 Tell each agent to read its brief, by its absolute path.
 Give it what the brief asks for.
@@ -23,4 +22,4 @@ After a report:
 - Apply a removal that the review agent lists, if the tests show that the
   behavior stays. For a removed test, obey "Not candidates" of
   `subtraction-pass.md`.
-- Send the fixes back to the same agent for a short check.
+- Send the fixes back to the same review agent for a short check.
